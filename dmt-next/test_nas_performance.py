@@ -262,6 +262,56 @@ class NasPerformanceTests(unittest.TestCase):
         self.assertFalse(any('AFVI2' in p or '/RX-/1' in p or '/RX-/9/1' in p for p in visited), visited)
         self.assertEqual(len(list((self.root / 'export').rglob('*.png'))), 1)
 
+    def test_raw_en00_download_stays_on_selected_lot_and_stops_at_quota(self):
+        from PySide6.QtGui import QColor, QImage
+        from PySide6.QtWidgets import QApplication
+        from workers.ivs_workers import FollowupImageDownloadThread
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        trial = self.root / 'data/AFVI1/M/RX-/9'
+        (trial / '1').mkdir(parents=True)
+        (trial / 'bundle.ini').write_text('ViaMCName=AFVI1\nIndex=1,2,3,4\n')
+        (self.root / 'data/AFVI2/M/RX-/9').mkdir(parents=True)
+        for number, barcode, code in ((4, 'RX-ANOTHER-01', 'EN00'), (3, 'RX-02', 'SM03'), (2, 'RX-01', 'en00')):
+            folder = trial / str(number)
+            photos = folder / 'Unit/U0/FC'
+            photos.mkdir(parents=True)
+            (folder / 'sample_ivs.xml').write_text(
+                f'<Root barcode="{barcode}"><Unit><P0 unit_idx="0" ivs_1="{code}"/></Unit></Root>')
+            for suffix, color in zip(('_Sub2', '', '_Sub1'), ('red', 'green', 'blue')):
+                image = QImage(64, 64, QImage.Format_RGB32)
+                image.fill(QColor(color))
+                self.assertTrue(image.save(str(photos / f'p0{suffix}.bmp')))
+            os.utime(folder, (1000000000 + number, 1000000000 + number))
+        os.utime(trial / '1', (1000000000, 1000000000))
+
+        baseline = {'scope': {}, 'high': ['OT06'], 'image_assignments': {}, 'raw_image_code': 'EN00'}
+        job = {'model': 'M', 'lot': 'RX-'}
+        session = self.session()
+        worker = FollowupImageDownloadThread({}, {'EN00': 1}, self.root / 'export', combined=True,
+                                             job=job, baseline=baseline, title='EN00 불량 이미지 다운로드')
+        saved, errors = [], []
+        worker.completed.connect(lambda counts, _cancelled: saved.append(counts))
+        worker.failed.connect(errors.append)
+        with patch('core.nas.NAS_ROOT', '/data'), patch('core.nas.MACHINES', ['AFVI1', 'AFVI2']), patch(
+                'workers.ivs_workers.connect', return_value=(SimpleNamespace(close=lambda: None), session)), patch.object(
+                session.raw, 'open', wraps=session.raw.open) as opened, patch.object(
+                session.raw, 'listdir_attr', wraps=session.raw.listdir_attr) as listed, patch.object(
+                session.raw, 'stat', wraps=session.raw.stat) as stats:
+            worker.run()
+        self.assertEqual(errors, [])
+        self.assertEqual(saved, [{'EN00': 1}])
+        photo_paths = [call.args[0] for call in opened.call_args_list if call.args[0].endswith('.bmp')]
+        self.assertEqual(len(photo_paths), 3)
+        self.assertTrue(all('/RX-/9/2/Unit/' in path for path in photo_paths))
+        visited = {call.args[0] for call in listed.call_args_list + stats.call_args_list}
+        self.assertFalse(any('AFVI2' in p or '/RX-/9/1' in p for p in visited), visited)
+        output = list((self.root / 'export' / 'EN00').glob('*.png'))
+        self.assertEqual(len(output), 1)
+        self.assertIn('RX-01', output[0].name)
+
 
 class ImageCatalogTests(unittest.TestCase):
     def records(self):

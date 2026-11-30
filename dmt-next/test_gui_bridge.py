@@ -212,6 +212,48 @@ class GuiTests(unittest.TestCase):
             connect.assert_not_called()
             history.range_dialog.reject()
 
+    def test_en00_can_open_from_an_old_ot06_only_history_with_consistent_counts(self):
+        from core import xml_followup
+
+        baseline = {'kind': xml_followup.IMAGE_JOB, 'strip_count': 20, 'total_units': 1600,
+                    'scope': {}, 'high': ['OT06'], 'image_assignments': {'TEST-01': [[1, 1, 'OT06']]},
+                    'evidence': {'TEST-01': {'width': 20}}}
+        details = {'image_counts': {'OT06': 3}, 'image_unmatched_strips': ['TEST-01']}
+        payload = {'schema': 'dmt-studio-ivs-v1', 'records': []}
+        with patch.dict(os.environ, {'DMT_CACHE_DIR': str(self.root / 'cache')}), patch(
+                'workers.ivs_workers.connect') as connect:
+            identity = xml_followup.store_job('MODEL', 'TEST-', baseline, 'images_ready')
+            xml_followup.finish(identity, 'images_ready', details, payload)
+            history = self.tab(11)
+            history.server = True
+            history.recovered = False
+            history.tick()
+            detail = history.detail.toPlainText()
+            self.assertIn('3% 이상 대상 없음', detail)
+            self.assertIn('이미지 대상 Strip: 0', detail)
+            self.assertNotIn('이미지 후보 준비 완료', detail)
+            self.assertNotIn('후보를 찾지 못한', detail)
+            self.assertNotIn('TEST-01', detail)
+            row = xml_followup.read_job(identity, include_xml=True)
+            self.assertEqual(row['status'], 'images_skipped')
+            self.assertEqual(json.loads(row['details']), details)
+            self.assertEqual(json.loads(row['xml']), payload)
+            self.action(history.en00_download, 'click')
+            dialog = history.range_dialog
+            self.assertEqual(dialog.windowTitle(), 'EN00 불량 이미지 다운로드')
+            self.assertEqual(list(dialog.quantities), ['EN00'])
+            self.assertTrue(any('원본 검사 XML' in label.text() for label in dialog.findChildren(W.QLabel)))
+            submit = next(button for button in dialog.findChildren(W.QPushButton) if button.text() == '다운로드')
+            with patch.object(history, 'start_download') as start:
+                self.action(dialog.quantities['EN00'], 'input', '1')
+                self.action(submit, 'click')
+                job, request, amounts, combined = start.call_args.args
+                self.assertEqual(job['id'], identity)
+                self.assertEqual(request['raw_image_code'], 'EN00')
+                self.assertEqual(amounts, {'EN00': 1})
+                self.assertTrue(combined)
+            connect.assert_not_called()
+
     def test_stale_disabled_and_reentrant_clicks_refresh_without_running_twice(self):
         tab = self.tab(6)
         button = tab.btn_its_coordinates

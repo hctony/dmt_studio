@@ -45,12 +45,16 @@ class ImageRangeDialog(QDialog):
 class FollowupImageRequestDialog(QDialog):
     submitted = Signal(dict)
 
-    def __init__(self, title, codes, available, *, combined, parent=None):
+    def __init__(self, title, codes, available, *, combined, source_note='', parent=None):
         super().__init__(parent)
         self.setProperty('dmt_presentation', 'image-range-dialog')
         self.setWindowTitle(title)
         self.quantities = {}
         layout = QVBoxLayout(self)
+        if source_note:
+            source = QLabel(source_note)
+            source.setWordWrap(True)
+            layout.addWidget(source)
         fields = QWidget()
         form = QFormLayout(fields)
         for code in codes:
@@ -62,7 +66,7 @@ class FollowupImageRequestDialog(QDialog):
         note = QLabel(_('코드별 세트 수를 입력하세요. 0을 입력한 코드는 건너뜁니다.'))
         note.setWordWrap(True)
         layout.addWidget(note)
-        format_note = QLabel(_('TOP 3는 세 조명을 PNG 한 장으로 저장합니다.') if combined else
+        format_note = QLabel(_('세 조명을 PNG 한 장으로 저장합니다.') if combined else
                              _('3% 이상 불량은 조명별 PNG로 저장합니다.'))
         format_note.setWordWrap(True)
         layout.addWidget(format_note)

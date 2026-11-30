@@ -23,7 +23,11 @@ STATUS = {
     'images_failed': '이미지 조회 실패',
     'verified': '검증 완료', 'difference': '차이 발견', 'incomplete': '검증 미완료', 'failed': '검증 실패',
 }
-KIND_LABELS = {xml_followup.IMAGE_JOB: '3% 이상', xml_followup.TOP_IMAGE_JOB: 'TOP 3'}
+KIND_LABELS = {xml_followup.IMAGE_JOB: '3% 이상', xml_followup.TOP_IMAGE_JOB: 'TOP 3', xml_followup.EN00_IMAGE_JOB: 'EN00'}
+CANDIDATE_LABELS = {
+    xml_followup.TOP_IMAGE_JOB: 'TOP 3 불량 이미지 후보',
+    xml_followup.EN00_IMAGE_JOB: 'EN00 불량 이미지 후보',
+}
 
 
 class XmlHistoryTab(QWidget):
@@ -35,8 +39,13 @@ class XmlHistoryTab(QWidget):
         actions = QHBoxLayout()
         self.top_download = QPushButton(_('TOP 3 불량 이미지 다운로드'))
         self.high_download = QPushButton(_('3% 이상 불량 이미지 다운로드'))
-        for button, kind in ((self.top_download, xml_followup.TOP_IMAGE_JOB),
-                             (self.high_download, xml_followup.IMAGE_JOB)):
+        self.en00_download = QPushButton(_('EN00 불량 이미지 다운로드'))
+        self.download_buttons = {
+            xml_followup.TOP_IMAGE_JOB: self.top_download,
+            xml_followup.IMAGE_JOB: self.high_download,
+            xml_followup.EN00_IMAGE_JOB: self.en00_download,
+        }
+        for kind, button in self.download_buttons.items():
             button.setProperty('dmt_presentation', 'defect-download-button')
             button.clicked.connect(lambda checked=False, mode=kind: self.open_selected_request(mode))
             actions.addWidget(button)
@@ -120,7 +129,7 @@ class XmlHistoryTab(QWidget):
         return self.entries[row]['id'] if 0 <= row < len(self.entries) else None
 
     def open_selected_request(self, kind):
-        title = self.top_download.text() if kind == xml_followup.TOP_IMAGE_JOB else self.high_download.text()
+        title = self.download_buttons[kind].text()
         row = self.table.currentRow()
         if not 0 <= row < len(self.entries):
             QMessageBox.information(self, title, _('이력에서 LOT를 선택하거나 수율 계산 화면에서 이미지를 여세요.'))
@@ -128,6 +137,9 @@ class XmlHistoryTab(QWidget):
         selected = self.entries[row]
         identity = selected['id'] if selected['kind'] == kind else (
             xml_followup.latest_image_job_id(selected['model'], selected['lot'], kind))
+        if not identity and kind == xml_followup.EN00_IMAGE_JOB:
+            self.open_image_request(selected['id'], request_kind=kind)
+            return
         if not identity and kind == xml_followup.IMAGE_JOB and not selected['kind']:
             identity = selected['id']
         if not identity:
@@ -136,7 +148,7 @@ class XmlHistoryTab(QWidget):
             return
         self.open_image_request(identity)
 
-    def open_image_request(self, identity):
+    def open_image_request(self, identity, *, request_kind=None):
         from ui.image_range import FollowupImageRequestDialog
 
         if self.worker and self.worker.isRunning():
@@ -154,30 +166,41 @@ class XmlHistoryTab(QWidget):
                 break
 
         baseline = json.loads(entry['baseline'])
-        kind = baseline.get('kind')
-        combined = kind == xml_followup.TOP_IMAGE_JOB
-        title = self.top_download.text() if combined else self.high_download.text()
-        codes = [code for code, _count in baseline.get('ranking', [])] if combined else baseline.get('high', [])
-        codes = [code for code in codes if followup_code(code)]
+        kind = request_kind or baseline.get('kind')
+        combined = kind in xml_followup.COMBINED_IMAGE_JOB_KINDS
+        title = self.download_buttons.get(kind, self.high_download).text()
+        source_note = ''
+        if kind == xml_followup.EN00_IMAGE_JOB:
+            codes = [xml_followup.EN00]
+            if xml_followup.image_target_strips(baseline, codes):
+                source_note = _('성적서의 EN00 좌표로 조회합니다.')
+            else:
+                baseline['raw_image_code'] = xml_followup.EN00
+                source_note = _('선택한 LOT의 원본 검사 XML에서 EN00을 조회합니다.')
+        else:
+            codes = xml_followup.image_codes(baseline)
         mapped = {row[2] for rows in baseline.get('image_assignments', {}).values() for row in rows}
         reported = json.loads(entry['details']).get('image_counts', {}) if entry['xml'] else {}
         available = (mapped | {code for code, count in reported.items() if count}) & set(codes)
+        if baseline.get('raw_image_code') in codes:
+            available.add(baseline['raw_image_code'])
         if not available:
             QMessageBox.information(self, title, _('선택한 유형에 다운로드할 불량 코드가 없습니다.'))
             return
-        self.range_dialog = FollowupImageRequestDialog(title, codes, available, combined=combined, parent=self)
+        self.range_dialog = FollowupImageRequestDialog(title, codes, available, combined=combined,
+                                                        source_note=source_note, parent=self)
         self.range_dialog.submitted.connect(
-            lambda quantities: self.start_download(entry, baseline, quantities, combined))
+            lambda quantities: self.start_download(entry, baseline, quantities, combined, title=title))
         self.range_dialog.show()
 
-    def start_download(self, entry, baseline, quantities, combined):
+    def start_download(self, entry, baseline, quantities, combined, *, title=None):
         from workers.ivs_workers import FollowupImageDownloadThread
 
         directory = QFileDialog.getExistingDirectory(self, _('이미지 저장 폴더'))
         if not directory or (self.worker and self.worker.isRunning()):
             return
         self.worker = FollowupImageDownloadThread({}, quantities, directory, combined=combined,
-                                                   job=entry, baseline=baseline)
+                                                   job=entry, baseline=baseline, title=title)
         self.worker.completed.connect(self.show_download_result)
         self.worker.failed.connect(self.show_download_error)
         self.worker.finished.connect(self.download_finished)
@@ -190,8 +213,8 @@ class XmlHistoryTab(QWidget):
         self.download_status.show()
 
     def set_download_active(self, active):
-        self.top_download.setEnabled(not active)
-        self.high_download.setEnabled(not active)
+        for button in self.download_buttons.values():
+            button.setEnabled(not active)
         self.stop_download.setEnabled(active)
 
     def cancel_download(self):
@@ -219,30 +242,39 @@ class XmlHistoryTab(QWidget):
             return
         details = json.loads(entry['details'])
         baseline = json.loads(entry['baseline'])
-        image_job = baseline.get('kind') in xml_followup.IMAGE_JOB_KINDS
-        top_job = baseline.get('kind') == xml_followup.TOP_IMAGE_JOB
+        kind = baseline.get('kind')
+        image_job = kind in xml_followup.IMAGE_JOB_KINDS
+        codes = xml_followup.image_codes(baseline)
+        targets = xml_followup.image_target_strips(baseline, codes)
+        status = xml_followup.image_history_status(entry['status'], baseline, details, entry['xml'])
+        label = _(STATUS[status])
+        self.table.item(self.table.currentRow(), 4).setText(label)
         strip_count = baseline.get('strip_count', len(baseline.get('strips', [])))
-        lines = [_(STATUS[entry['status']]),
+        lines = [label,
                  _('성적서 집계 Strip / Unit') + f": {strip_count} / {baseline.get('total_units', 0)}"]
-        if image_job:
-            strips = sum(any(followup_code(row[2]) for row in rows) for rows in baseline['image_assignments'].values())
-            lines.append(_('이미지 대상 Strip') + f": {strips}")
-        if top_job:
+        if baseline.get('raw_image_code') == xml_followup.EN00:
+            lines.append(_('선택한 LOT의 원본 검사 XML에서 EN00을 조회합니다.'))
+        elif image_job:
+            lines.append(_('이미지 대상 Strip') + f": {len(targets)}")
+        if kind == xml_followup.TOP_IMAGE_JOB:
             lines.append(_('TOP 3 불량 Unit 수') + ': ' + ', '.join(
                 f'{code}: {count:,}' for code, count in baseline['ranking'] if followup_code(code)))
         groups = [('xml_only', 'XML에만 있는 Strip'), ('txt_only', 'TXT에만 있는 Strip'),
-                  ('older_txt', '최신 XML보다 오래된 공정 TXT'), ('xml_only_coords', 'XML에만 기록된 불량 좌표'),
-                  ('image_unmatched_strips', '이미지 후보를 찾지 못한 Strip')]
+                  ('older_txt', '최신 XML보다 오래된 공정 TXT'), ('xml_only_coords', 'XML에만 기록된 불량 좌표')]
         for key, label in groups:
             if key in details:
                 found = details[key]
                 lines.append(_(label) + f': {len(found)}')
                 lines.extend(found)
-        if details.get('image_unidentified_folders'):
+        unmatched = [strip for strip in details.get('image_unmatched_strips', []) if strip in targets]
+        if unmatched:
+            lines.append(_('이전 조회에서 후보를 찾지 못한 대상 Strip') + f': {len(unmatched)}')
+            lines.extend(unmatched)
+        if targets and details.get('image_unidentified_folders'):
             lines.append(_('바코드를 확인하지 못한 폴더') + f": {details['image_unidentified_folders']}")
-        counts = {code: count for code, count in details.get('image_counts', {}).items() if followup_code(code)}
+        counts = {code: count for code, count in details.get('image_counts', {}).items() if code in codes}
         if counts:
-            lines.append((_('TOP 3 불량 이미지 후보') if top_job else _('3% 이상 불량 이미지 후보')) + ': ' +
+            lines.append(_(CANDIDATE_LABELS.get(kind, '3% 이상 불량 이미지 후보')) + ': ' +
                          ', '.join(f'{code}: {count}' for code, count in counts.items()))
         if details.get('error'):
             lines.append(details['error'])

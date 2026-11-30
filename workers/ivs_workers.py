@@ -413,7 +413,7 @@ class FollowupImageDownloadThread(QThread):
     failed = Signal(str)
     dmt_background = True
 
-    def __init__(self, candidates, quantities, directory, *, combined, job=None, baseline=None):
+    def __init__(self, candidates, quantities, directory, *, combined, job=None, baseline=None, title=None):
         super().__init__()
         self.candidates = candidates
         self.quantities = {code: size for code, size in quantities.items() if size > 0 and followup_code(code)}
@@ -424,7 +424,7 @@ class FollowupImageDownloadThread(QThread):
         self.cancel = threading.Event()
         self.ssh = None
         self.run_id = uuid4().hex[:12]
-        title = 'TOP 3 불량 이미지 다운로드' if combined else '3% 이상 불량 이미지 다운로드'
+        title = title or ('TOP 3 불량 이미지 다운로드' if combined else '3% 이상 불량 이미지 다운로드')
         self.dmt_progress = {'stage': _(title), 'value': 0, 'max': sum(self.quantities.values()), 'detail': ''}
 
     def stop(self):
@@ -525,7 +525,7 @@ class FollowupImageDownloadThread(QThread):
         self.dmt_progress = {**self.dmt_progress, 'detail': detail}
 
     def cached_records(self):
-        if not self.job or not self.job.get('xml'):
+        if not self.job or not self.job.get('xml') or self.baseline.get('raw_image_code'):
             return chain.from_iterable(self.candidates.get(code, ()) for code in self.quantities)
         from core import xml_followup
         from core.ivs import load_records_from_payload

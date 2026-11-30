@@ -44,6 +44,8 @@ def parse_ivs_xml(
     progress: Optional[Callable[[str], None]] = None,
     should_stop=None,
     on_strip=None,
+    *,
+    allowed_codes: set[str] | None = None,
 ) -> list[DefectRecord]:
     check_cancelled(should_stop)
     records: list[DefectRecord] = []
@@ -75,6 +77,8 @@ def parse_ivs_xml(
                 continue
             ivs_1 = p_elem.attrib.get("ivs_1", "").strip()
             if not ivs_1 or ivs_1 == "0":
+                continue
+            if allowed_codes is not None and ivs_1.upper() not in allowed_codes:
                 continue
 
             unit_idx = p_elem.attrib.get("unit_idx", "0").strip()

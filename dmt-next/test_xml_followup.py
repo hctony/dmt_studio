@@ -97,6 +97,30 @@ class XmlFollowupTests(unittest.TestCase):
         self.assertEqual([record.ivs_1 for record in selected], ['OT06'])
         self.assertEqual(original.ivs_1, '9998')
 
+    def test_en00_registration_targets_confirmed_report_coordinates_without_rank_or_rate(self):
+        from core.report_trace import SKI_UNKNOWN_ALLOCATED
+
+        summary = {'lot_id': 'TEST-', 'units_per_strip': 20, 'total_units': 5000, 'report_trace': {
+            'selected_strip_ids': ['TEST-01'], 'strips': {'TEST-01': {'x_count': 5}},
+            'groups': [
+                {'strip_id': 'TEST-01', 'code': 'EN00', 'coords': [[1, 1]], 'reason': 'gather'},
+                {'strip_id': 'TEST-01', 'code': 'EN00', 'coords': [[2, 1]], 'reason': SKI_UNKNOWN_ALLOCATED},
+                {'strip_id': 'TEST-01', 'code': 'SM03', 'coords': [[3, 1]], 'reason': 'gather'},
+            ]}}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'DMT_CACHE_DIR': folder + '/cache'}):
+            identity = xml_followup.register_en00('MODEL', summary)
+            row = xml_followup.read_job(identity)
+            baseline = json.loads(row['baseline'])
+            self.assertEqual(row['status'], 'pending_images')
+            self.assertEqual(baseline['kind'], xml_followup.EN00_IMAGE_JOB)
+            self.assertEqual(baseline['image_assignments'], {'TEST-01': [[1, 1, 'EN00']]})
+            self.assertNotIn('raw_image_code', baseline)
+            self.assertIsNone(xml_followup.claim())
+            summary['report_trace']['groups'].clear()
+            self.assertIsNone(xml_followup.register_en00('MODEL', summary))
+            manual = xml_followup.register_en00('MODEL', summary, allow_raw=True)
+            self.assertEqual(json.loads(xml_followup.read_job(manual)['baseline'])['raw_image_code'], 'EN00')
+
     def test_top_three_uses_report_counts_and_waits_for_an_explicit_request(self):
         from core.report_trace import SKI_UNKNOWN_ALLOCATED
 

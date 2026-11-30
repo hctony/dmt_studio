@@ -14,7 +14,10 @@ from core.utils import unit_idx_to_xy
 
 IMAGE_JOB = 'image-lookup-v1'
 TOP_IMAGE_JOB = 'top-images-v1'
-IMAGE_JOB_KINDS = {IMAGE_JOB, TOP_IMAGE_JOB}
+EN00_IMAGE_JOB = 'en00-images-v1'
+EN00 = 'EN00'
+IMAGE_JOB_KINDS = {IMAGE_JOB, TOP_IMAGE_JOB, EN00_IMAGE_JOB}
+COMBINED_IMAGE_JOB_KINDS = {TOP_IMAGE_JOB, EN00_IMAGE_JOB}
 LEGACY_TOP_LOOKUP_ERRORS = (
     "cannot access local variable '_' where it is not associated with a value",
     "local variable '_' referenced before assignment",
@@ -57,6 +60,42 @@ def register_top(model, summary, report):
     return store_job(model, summary['lot_id'], baseline, state)
 
 
+def register_en00(model, summary, *, allow_raw=False):
+    baseline = report_image_baseline(model, summary, {EN00}, EN00_IMAGE_JOB)
+    if not baseline['image_assignments']:
+        if not allow_raw:
+            return None
+        baseline['raw_image_code'] = EN00
+    return store_job(model, summary['lot_id'], baseline, 'pending_images')
+
+
+def image_codes(baseline):
+    if baseline.get('kind') == EN00_IMAGE_JOB:
+        return [EN00]
+    codes = ([code for code, _ in baseline.get('ranking', [])]
+             if baseline.get('kind') == TOP_IMAGE_JOB else baseline.get('high', []))
+    return [code for code in codes if followup_code(code)]
+
+
+def image_target_strips(baseline, codes):
+    codes = set(codes)
+    return {strip for strip, rows in baseline.get('image_assignments', {}).items()
+            if any(code in codes for _, _, code in rows)}
+
+
+def image_history_status(status, baseline, details, has_xml):
+    kind = baseline.get('kind')
+    if status != 'images_ready' or kind not in IMAGE_JOB_KINDS:
+        return status
+    codes = image_codes(baseline)
+    counts = details.get('image_counts', {})
+    if has_xml and any(counts.get(code, 0) for code in codes):
+        return status
+    if image_target_strips(baseline, codes) or baseline.get('raw_image_code') == EN00:
+        return 'pending_images'
+    return 'images_skipped' if kind == IMAGE_JOB else 'images_missing'
+
+
 def report_image_baseline(model, summary, codes, kind):
     lot = str(summary['lot_id']).strip()
     if not model or not lot:
@@ -71,7 +110,7 @@ def report_image_baseline(model, summary, codes, kind):
     assignments = {}
     for group in trace['groups']:
         code = excel_code(group['code'])
-        if kind == TOP_IMAGE_JOB and group.get('reason') in {
+        if kind in COMBINED_IMAGE_JOB_KINDS and group.get('reason') in {
                 SKI_UNKNOWN_ALLOCATED, 'ski_unassigned', 'xout_fill', 'missing_code'}:
             continue
         if code in codes:
@@ -142,6 +181,13 @@ def recover(*, defer_queued=False):
                             AND CASE WHEN json_valid(baseline) THEN json_extract(baseline, '$.kind') END=?
                             AND CASE WHEN json_valid(details) THEN json_extract(details, '$.error') END IN (?,?)''',
                        (time.time(), TOP_IMAGE_JOB, *LEGACY_TOP_LOOKUP_ERRORS))
+            rows = db.execute('''SELECT id,status,baseline,details,xml<>'' AS has_xml
+                                 FROM jobs WHERE status='images_ready' AND json_valid(baseline) AND json_valid(details)''')
+            for row in rows.fetchall():
+                status = image_history_status(row['status'], json.loads(row['baseline']),
+                                              json.loads(row['details']), row['has_xml'])
+                if status != row['status']:
+                    db.execute('UPDATE jobs SET status=?, updated=? WHERE id=?', (status, time.time(), row['id']))
 
 
 def request_images(identity):

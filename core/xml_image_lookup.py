@@ -1,6 +1,6 @@
 """Locate and parse only the inspection XML needed by a report's image targets."""
 from collections import defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from core.cancellation import check_cancelled
 from core.image_catalog import ImageCatalog
@@ -10,7 +10,8 @@ from core.nas import (
     find_fc_file, folder_index, iter_dirs, iter_lot_trials, list_lot_trials, load_valid_bundle_indexes, recent_dirs,
 )
 from core.rework_scope import cutoff
-from core.xml_followup import image_records
+from core.utils import lot_from_strip_id
+from core.xml_followup import EN00, image_records
 
 
 def _barcode(sftp, path, metadata=None):
@@ -56,14 +57,17 @@ def _folder_barcodes(sftp, context, folder, files):
 
 def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop, progress):
     """Yield candidates as each folder is visited so the caller can stop at its quota."""
-    codes_by_strip = {strip: {code for _, _, code in rows} for strip, rows in baseline['image_assignments'].items()}
-    if not any(codes & remaining_codes for codes in codes_by_strip.values()):
+    codes_by_strip = {strip: {code for _, _, code in rows}
+                      for strip, rows in baseline.get('image_assignments', {}).items()}
+    raw_en00 = baseline.get('raw_image_code') == EN00 and EN00 in remaining_codes
+    if not raw_en00 and not any(codes & remaining_codes for codes in codes_by_strip.values()):
         return
     if any(not value or value in {'.', '..'} or '/' in value or '\\' in value for value in (model, lot)):
         raise ValueError('Invalid model or LOT')
     sftp.should_stop = should_stop
     sftp._dmt_lazy_images = True
     after = cutoff(baseline.get('scope', {}))
+    lot_key = lot.strip().upper().rstrip('-')
     for context in iter_lot_trials(model, lot, sftp, should_stop, newest_first=True):
         valid = load_valid_bundle_indexes(context.path, sftp)
         if not valid:
@@ -76,6 +80,13 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
             root = f'{context.path}/{folder}'
             files = _file_metadata(sftp, find_ivs_files(root, sftp), after)
             if not files:
+                continue
+            if raw_en00:
+                for path in sorted(files, key=lambda path: (files[path].st_mtime or 0, path), reverse=True):
+                    records = parse_ivs_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes={EN00})
+                    for record in records:
+                        if record.is_rate_defect and lot_from_strip_id(record.strip_id).rstrip('-') == lot_key:
+                            yield replace(record, ivs_1=EN00)
                 continue
             barcodes, _unidentified = _folder_barcodes(sftp, context, folder, files)
             matching = {strip: baseline['image_assignments'][strip] for strip in barcodes
