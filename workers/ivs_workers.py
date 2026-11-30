@@ -2,10 +2,12 @@
 from __future__ import annotations
 from core.i18n import _
 
+import csv
 import traceback
 import json
 import threading
 import time
+from collections import Counter
 from contextlib import suppress
 from dataclasses import asdict
 from itertools import chain
@@ -16,6 +18,7 @@ from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSaveFile, QThread, S
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtCore import Qt
 
+from config import NAS_HOST
 from core.models import DefectRecord
 from core.nas import (
     connect, iter_dirs, folder_index,
@@ -27,6 +30,7 @@ from core.image_catalog import ImageCatalog, image_key
 from core.report_codes import followup_code
 from core.utils import sanitize_filename
 from core.cancellation import OperationCancelled, check_cancelled
+from core.xml_followup import image_report_counts, source_image_code
 
 
 class IvsScanThread(QThread):
@@ -416,13 +420,23 @@ class FollowupImageDownloadThread(QThread):
     def __init__(self, candidates, quantities, directory, *, combined, job=None, baseline=None, title=None):
         super().__init__()
         self.candidates = candidates
-        self.quantities = {code: size for code, size in quantities.items() if size > 0 and followup_code(code)}
+        self.baseline = baseline or {}
+        self.raw_code = source_image_code(self.baseline.get('raw_image_code'))
+        self.quantities = {code: size for code, size in quantities.items()
+                           if size > 0 and (code == self.raw_code if self.raw_code else followup_code(code))}
         self.checked = dict.fromkeys(self.quantities, 0)
         self.unavailable = dict.fromkeys(self.quantities, 0)
+        self.xml_checked = set()
+        self.xml_failed = set()
+        self.report_counts = image_report_counts(self.baseline)
+        self.process_counts = self.baseline.get('process_counts', {})
+        self.report_targets = Counter(code for rows in self.baseline.get('image_assignments', {}).values()
+                                      for _, _, code in rows)
         self.directory = Path(directory)
         self.combined = combined
         self.job = job
-        self.baseline = baseline
+        self.source_rows = []
+        self.source_index = None
         self.cancel = threading.Event()
         self.ssh = None
         self.run_id = uuid4().hex[:12]
@@ -467,15 +481,15 @@ class FollowupImageDownloadThread(QThread):
                 with sftp.open(path, 'rb') as source:
                     image = QImage.fromData(source.read())
                 if not image.isNull():
-                    images.append((number, image))
+                    images.append((number, path, image))
             except (FileNotFoundError, PermissionError):
                 continue
         return images if not self.combined or len(images) == 3 else []
 
     def compose(self, record, images):
         header_height = 44
-        combined = QImage(sum(image.width() for _, image in images),
-                          max(image.height() for _, image in images) + header_height,
+        combined = QImage(sum(image.width() for _, _, image in images),
+                          max(image.height() for _, _, image in images) + header_height,
                           QImage.Format_RGB32)
         if combined.isNull():
             raise OSError('IMAGE_COMPOSITION_FAILED')
@@ -487,28 +501,43 @@ class FollowupImageDownloadThread(QThread):
         painter.setPen(Qt.white)
         painter.drawText(6, 17, f'{record.lot} · {record.strip_id} · U{record.unit_idx} · {record.face} · {record.ivs_1}')
         left = 0
-        for number, image in images:
+        for number, _, image in images:
             painter.drawText(left + 6, 38, f'LIGHT_{number}')
             painter.drawImage(left, header_height, image)
             left += image.width()
         painter.end()
         return combined
 
-    def save_images(self, record, images, index):
-        folder = self.directory / sanitize_filename(record.ivs_1)
+    def save_images(self, record, images, code, index):
+        folder = self.directory / sanitize_filename(code)
         folder.mkdir(parents=True, exist_ok=True)
         name = sanitize_filename(f'{record.lot}_{record.strip_id}_U{record.unit_idx}_{record.face}_'
                                  f'p{record.img_merge_idx}_{record.machine}_T{record.trial}_{record.strip_folder}_'
                                  f'{self.run_id}_{index:04d}')
+        source = {
+            'selected_code': code, 'ivs_1': record.ivs_1, 'xml_element': record.source_element,
+            'model': record.model, 'lot': record.lot, 'strip_id': record.strip_id,
+            'unit_idx': record.unit_idx, 'def_side': record.def_side, 'face': record.face,
+            'img_merge_idx': record.img_merge_idx, 'machine': record.machine, 'trial': record.trial,
+            'strip_folder': record.strip_folder, 'nas_host': NAS_HOST, 'source_xml': record.source_xml,
+            'strip_pt_x': record.strip_pt_x, 'strip_pt_y': record.strip_pt_y,
+            'img_pt_x': record.img_pt_x, 'img_pt_y': record.img_pt_y,
+        }
         if self.combined:
-            outputs = [(name, self.compose(record, images))]
+            outputs = [(name, self.compose(record, images), [(number, path) for number, path, _ in images])]
         else:
             outputs = [(f'{name}_LIGHT_{number}', label_image(image, (
                 f'LOT: {record.lot}\nStrip: {record.strip_id}\nUnit: {record.unit_idx}  '
-                f'Light: LIGHT_{number}\nCode: {record.ivs_1}  {record.machine} T{record.trial}')))
-                for number, image in images]
-        for filename, image in outputs:
+                f'Light: LIGHT_{number}\nCode: {record.ivs_1}  {record.machine} T{record.trial}')), [(number, path)])
+                for number, path, image in images]
+        for filename, image, paths in outputs:
             output = folder / (filename + '.png')
+            lights = dict(paths)
+            row = {'output_file': output.relative_to(self.directory).as_posix(), **source,
+                   **{f'light_{number}_path': lights.get(number, '') for number in range(3)}}
+            for field, value in row.items():
+                if value != '':
+                    image.setText(field, str(value))
             staging = folder / ('.' + filename + '.tmp')
             destination = QSaveFile(str(staging))
             if not destination.open(QIODevice.WriteOnly):
@@ -520,14 +549,40 @@ class FollowupImageDownloadThread(QThread):
                 raise OSError(destination.errorString())
             try:
                 staging.replace(output)
+                self.source_rows.append(row)
             finally:
                 staging.unlink(missing_ok=True)
+
+    def save_source_index(self):
+        if not self.source_rows:
+            return
+        output = self.directory / f'DMT-image-sources-{self.run_id}.csv'
+        staging = output.with_name('.' + output.name + '.tmp')
+        try:
+            with staging.open('w', encoding='utf-8-sig', newline='') as file:
+                writer = csv.DictWriter(file, fieldnames=self.source_rows[0])
+                writer.writeheader()
+                writer.writerows(self.source_rows)
+            staging.replace(output)
+        finally:
+            staging.unlink(missing_ok=True)
+        self.source_index = output
 
     def progress(self, detail):
         self.dmt_progress = {**self.dmt_progress, 'detail': detail}
 
+    def parse_image_xml(self, path, sftp, context, folder, *, should_stop, allowed_codes):
+        self.xml_checked.add(path)
+        self.xml_failed.discard(path)
+
+        def record_error(message):
+            self.xml_failed.add(path)
+            self.progress(message)
+
+        return parse_ivs_xml(path, sftp, context, folder, record_error, should_stop, allowed_codes=allowed_codes)
+
     def cached_records(self):
-        if not self.job or not self.job.get('xml') or self.baseline.get('raw_image_code'):
+        if not self.job or not self.job.get('xml') or self.raw_code:
             return chain.from_iterable(self.candidates.get(code, ()) for code in self.quantities)
         from core import xml_followup
         from core.ivs import load_records_from_payload
@@ -556,15 +611,16 @@ class FollowupImageDownloadThread(QThread):
             self.ssh, sftp = connect(on_client=self.set_client)
             if getattr(sftp, '_dmt_scan_session', False) is True:
                 sftp.should_stop = self.cancel.is_set
-            if self.job and self.job.get('xml') and not self.baseline.get('raw_image_code'):
+            if self.job and self.job.get('xml') and not self.raw_code:
                 cached = iter_verified_cached_samples(
                     sftp, self.job['model'], self.job['lot'], self.baseline, cached, remaining,
-                    self.cancel.is_set, self.progress)
+                    self.cancel.is_set, self.progress, parse_xml=self.parse_image_xml)
             extra = iter_image_samples(sftp, self.job['model'], self.job['lot'], self.baseline,
-                                       remaining, self.cancel.is_set, self.progress) if self.job else ()
+                                       remaining, self.cancel.is_set, self.progress,
+                                       parse_xml=self.parse_image_xml) if self.job else ()
             for record in chain(cached, extra):
                 check_cancelled(self.cancel.is_set)
-                code = record.ivs_1
+                code = record.ivs_1.strip().upper()
                 if code not in remaining:
                     continue
                 key = image_key(record)
@@ -578,7 +634,7 @@ class FollowupImageDownloadThread(QThread):
                     self.unavailable[code] += 1
                     continue
                 check_cancelled(self.cancel.is_set)
-                self.save_images(record, images, saved[code] + 1)
+                self.save_images(record, images, code, saved[code] + 1)
                 saved[code] += 1
                 self.dmt_progress = {**self.dmt_progress, 'value': sum(saved.values())}
                 if saved[code] == self.quantities[code]:
@@ -596,6 +652,10 @@ class FollowupImageDownloadThread(QThread):
                     with suppress(Exception):
                         connection.close()
             self.ssh = None
+        try:
+            self.save_source_index()
+        except OSError:
+            failure = failure or traceback.format_exc()
         if failure:
             self.failed.emit(failure)
         else:

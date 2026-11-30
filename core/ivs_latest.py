@@ -1,6 +1,6 @@
 """Select one inspection occurrence per XML barcode, retaining split XML views."""
 from collections import defaultdict
-from dataclasses import astuple
+from dataclasses import fields
 import math
 
 def epoch_key(event):
@@ -37,7 +37,8 @@ def select_latest(records,events):
         if (record.machine,record.trial)!=(head['machine'],head['trial']):continue
         if head.get('strip_folder') and record.strip_folder!=head['strip_folder']:continue
         # The same physical occurrence can contain front/back or other split XMLs.
-        identity=astuple(record);identity=identity[:-1]+(tuple(identity[-1]),)
+        identity = tuple(getattr(record, field.name) for field in fields(record)
+                         if field.name not in {'images', 'source_element'}) + (tuple(record.images),)
         if identity in seen:continue
         seen.add(identity);result.append(record)
     unique_issues=[dict(pair) for pair in dict.fromkeys(tuple(sorted(issue.items())) for issue in issues)]

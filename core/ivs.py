@@ -113,6 +113,7 @@ def parse_ivs_xml(
                     source_xml=xml_path,
                     images=([base_img_path+suffix+'.bmp' for suffix in ('_Sub2','','_Sub1')]
                             if getattr(sftp,'_dmt_lazy_images',False) is True else resolve_three_images(sftp, base_img_path, should_stop)),
+                    source_element=p_elem.tag.split("}")[-1],
                 )
             )
     return records

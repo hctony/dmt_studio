@@ -98,29 +98,23 @@ class XmlFollowupTests(unittest.TestCase):
         self.assertEqual(original.ivs_1, '9998')
         self.assertEqual(xml_followup.image_records(baseline, [original], require_source_code=True), [])
 
-    def test_en00_registration_targets_confirmed_report_coordinates_without_rank_or_rate(self):
-        from core.report_trace import SKI_UNKNOWN_ALLOCATED
-
-        summary = {'lot_id': 'TEST-', 'units_per_strip': 20, 'total_units': 5000, 'report_trace': {
-            'selected_strip_ids': ['TEST-01'], 'strips': {'TEST-01': {'x_count': 5}},
-            'groups': [
-                {'strip_id': 'TEST-01', 'code': 'EN00', 'coords': [[1, 1]], 'reason': 'gather'},
-                {'strip_id': 'TEST-01', 'code': 'EN00', 'coords': [[2, 1]], 'reason': SKI_UNKNOWN_ALLOCATED},
-                {'strip_id': 'TEST-01', 'code': 'SM03', 'coords': [[3, 1]], 'reason': 'gather'},
-            ]}}
+    def test_code_selection_remembers_report_counts_without_queuing_xml(self):
+        counts = {'EN00': 1, 'SM03': 500, 'OT12': 499, 'EN02': 400, 'OT06': 600}
+        summary = {'lot_id': 'TEST-', 'total_strips': 250, 'total_units': 5000,
+                   'rework_scope': {'reuse_xml': True}}
+        report = {'final_defects_by_code_including_bbt': {code: {'count': count} for code, count in counts.items()}}
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'DMT_CACHE_DIR': folder + '/cache'}):
-            identity = xml_followup.register_en00('MODEL', summary)
+            identity = xml_followup.register_code_selection('MODEL', summary, report)
             row = xml_followup.read_job(identity)
             baseline = json.loads(row['baseline'])
             self.assertEqual(row['status'], 'pending_images')
-            self.assertEqual(baseline['kind'], xml_followup.EN00_IMAGE_JOB)
-            self.assertEqual(baseline['image_assignments'], {'TEST-01': [[1, 1, 'EN00']]})
+            self.assertEqual(baseline['kind'], xml_followup.CODE_IMAGE_JOB)
+            self.assertEqual(baseline['scope'], {})
+            self.assertEqual(xml_followup.image_codes(baseline), sorted(counts))
+            self.assertEqual(xml_followup.image_report_counts(baseline), counts)
             self.assertNotIn('raw_image_code', baseline)
+            self.assertNotIn('image_assignments', baseline)
             self.assertIsNone(xml_followup.claim())
-            summary['report_trace']['groups'].clear()
-            self.assertIsNone(xml_followup.register_en00('MODEL', summary))
-            manual = xml_followup.register_en00('MODEL', summary, allow_raw=True)
-            self.assertEqual(json.loads(xml_followup.read_job(manual)['baseline'])['raw_image_code'], 'EN00')
 
     def test_top_three_uses_report_counts_and_waits_for_an_explicit_request(self):
         from core.report_trace import SKI_UNKNOWN_ALLOCATED

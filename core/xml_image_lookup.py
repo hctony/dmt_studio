@@ -1,6 +1,6 @@
 """Locate and parse only the inspection XML needed by a report's image targets."""
 from collections import defaultdict
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import PurePosixPath
 
 from core import nas
@@ -14,7 +14,7 @@ from core.nas import (
 )
 from core.rework_scope import cutoff
 from core.utils import lot_from_strip_id
-from core.xml_followup import EN00, image_records
+from core.xml_followup import image_records, source_image_code
 
 
 def _barcode(sftp, path, metadata=None):
@@ -58,12 +58,14 @@ def _folder_barcodes(sftp, context, folder, files):
     return by_barcode, False
 
 
-def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop, progress):
+def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop, progress, *, parse_xml=parse_ivs_xml):
     """Yield candidates as each folder is visited so the caller can stop at its quota."""
     codes_by_strip = {strip: {code for _, _, code in rows}
                       for strip, rows in baseline.get('image_assignments', {}).items()}
-    raw_en00 = baseline.get('raw_image_code') == EN00 and EN00 in remaining_codes
-    if not raw_en00 and not any(codes & remaining_codes for codes in codes_by_strip.values()):
+    raw_code = source_image_code(baseline.get('raw_image_code'))
+    if raw_code and raw_code not in remaining_codes:
+        return
+    if not raw_code and not any(codes & remaining_codes for codes in codes_by_strip.values()):
         return
     if any(not value or value in {'.', '..'} or '/' in value or '\\' in value for value in (model, lot)):
         raise ValueError('Invalid model or LOT')
@@ -84,12 +86,12 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
             files = _file_metadata(sftp, find_ivs_files(root, sftp), after)
             if not files:
                 continue
-            if raw_en00:
+            if raw_code:
                 for path in sorted(files, key=lambda path: (files[path].st_mtime or 0, path), reverse=True):
-                    records = parse_ivs_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes={EN00})
+                    records = parse_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes={raw_code})
                     for record in records:
-                        if record.is_rate_defect and lot_from_strip_id(record.strip_id).rstrip('-') == lot_key:
-                            yield replace(record, ivs_1=EN00)
+                        if lot_from_strip_id(record.strip_id).rstrip('-') == lot_key:
+                            yield record
                 continue
             barcodes, _unidentified = _folder_barcodes(sftp, context, folder, files)
             matching = {strip: baseline['image_assignments'][strip] for strip in barcodes
@@ -98,13 +100,14 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
                            key=lambda path: (files[path].st_mtime or 0, path), reverse=True)
             sample = {**baseline, 'image_assignments': matching}
             for path in paths:
-                records = parse_ivs_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes=remaining_codes)
+                records = parse_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes=remaining_codes)
                 for record in image_records(sample, records, require_source_code=True):
-                    if record.ivs_1 in remaining_codes:
+                    if record.ivs_1.upper() in remaining_codes:
                         yield record
 
 
-def iter_verified_cached_samples(sftp, model, lot, baseline, candidates, remaining_codes, should_stop, progress):
+def iter_verified_cached_samples(sftp, model, lot, baseline, candidates, remaining_codes, should_stop, progress,
+                                 *, parse_xml=parse_ivs_xml):
     """Reuse cached XML paths, using the original ivs_1 rather than cached report labels."""
     after = cutoff(baseline.get('scope', {}))
     nas_root = PurePosixPath(nas.NAS_ROOT)
@@ -132,12 +135,12 @@ def iter_verified_cached_samples(sftp, model, lot, baseline, candidates, remaini
             continue
         progress(f'{lot} · {machine}/{trial}/{folder}')
         context = TrialContext(machine, model, lot, trial, source.parent.parent.as_posix())
-        records = parse_ivs_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes=remaining_codes)
+        records = parse_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes=remaining_codes)
         matching_strips = {record.strip_id for record in records}
         assignments = {strip: target_assignments[strip] for strip in matching_strips if strip in target_assignments}
         sample = {**baseline, 'image_assignments': assignments}
         for record in image_records(sample, records, require_source_code=True):
-            if record.ivs_1 in remaining_codes:
+            if record.ivs_1.upper() in remaining_codes:
                 yield record
 
 

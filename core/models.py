@@ -43,6 +43,7 @@ class DefectRecord:
     img_pt_y: float
     source_xml: str
     images: list[str] = field(default_factory=list)
+    source_element: str = ""
 
     @property
     def is_rework(self) -> bool:

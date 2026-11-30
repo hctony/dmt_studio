@@ -45,16 +45,12 @@ class ImageRangeDialog(QDialog):
 class FollowupImageRequestDialog(QDialog):
     submitted = Signal(dict)
 
-    def __init__(self, title, codes, available, *, combined, source_note='', parent=None):
+    def __init__(self, title, codes, available, *, combined, parent=None):
         super().__init__(parent)
         self.setProperty('dmt_presentation', 'image-range-dialog')
         self.setWindowTitle(title)
         self.quantities = {}
         layout = QVBoxLayout(self)
-        if source_note:
-            source = QLabel(source_note)
-            source.setWordWrap(True)
-            layout.addWidget(source)
         fields = QWidget()
         form = QFormLayout(fields)
         for code in codes:
@@ -93,3 +89,58 @@ class FollowupImageRequestDialog(QDialog):
             return
         self.accept()
         self.submitted.emit({code: size for code, size in sizes.items() if size})
+
+
+class CodeImageRequestDialog(QDialog):
+    submitted = Signal(str, int)
+
+    def __init__(self, title, model, lot, codes, parent=None):
+        super().__init__(parent)
+        self.setProperty('dmt_presentation', 'image-range-dialog')
+        self.setWindowTitle(title)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f'{model} · {lot}'))
+        fields = QWidget()
+        form = QFormLayout(fields)
+        self.code = QComboBox()
+        self.code.setEditable(True)
+        self.code.setInsertPolicy(QComboBox.NoInsert)
+        self.code.setProperty('dmt_literal_text', True)
+        self.code.addItems(codes)
+        self.code.setCurrentIndex(-1)
+        self.code.lineEdit().setPlaceholderText(_('불량 코드 선택 또는 직접 입력'))
+        self.quantity = QLineEdit('10')
+        form.addRow(_('불량코드'), self.code)
+        form.addRow(_('요청 세트'), self.quantity)
+        layout.addWidget(fields)
+
+        for message in ('목록에서 선택하거나 원본 XML의 불량 코드를 직접 입력하세요.',
+                        '세 조명을 PNG 한 장으로 저장합니다.'):
+            note = QLabel(_(message))
+            note.setWordWrap(True)
+            layout.addWidget(note)
+        row = QHBoxLayout()
+        download = QPushButton(_('다운로드'))
+        cancel = QPushButton(_('취소'))
+        download.clicked.connect(self.choose)
+        cancel.clicked.connect(self.reject)
+        row.addWidget(download)
+        row.addWidget(cancel)
+        layout.addLayout(row)
+
+    def choose(self):
+        from core.xml_followup import source_image_code
+
+        code = source_image_code(self.code.currentText())
+        if not code:
+            QMessageBox.warning(self, _('범위 확인'), _('유효한 불량 코드를 선택하거나 입력하세요.'))
+            return
+        try:
+            quantity = int(self.quantity.text().strip())
+            if quantity < 1:
+                raise ValueError
+        except ValueError:
+            QMessageBox.warning(self, _('범위 확인'), _('받을 불량 코드에 1 이상의 세트 수를 입력하세요.'))
+            return
+        self.accept()
+        self.submitted.emit(code, quantity)

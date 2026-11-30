@@ -68,7 +68,7 @@ class GuiTests(unittest.TestCase):
             on_client(ssh)
             return ssh, sftp
 
-        def lookup(sftp, model, lot, baseline, remaining, should_stop, progress):
+        def lookup(sftp, model, lot, baseline, remaining, should_stop, progress, **options):
             entered.set()
             released.wait(5)
             check_cancelled(should_stop)
@@ -125,6 +125,7 @@ class GuiTests(unittest.TestCase):
             tab = self.tab(6)
             self.assertTrue(tab.btn_download_top_images.isVisible())
             self.assertTrue(tab.btn_download_high_images.isVisible())
+            self.assertTrue(tab.btn_download_code_images.isVisible())
             history = self.tab(11)
             self.assertTrue(history.top_download.isVisible())
             self.assertTrue(history.high_download.isVisible())
@@ -146,10 +147,11 @@ class GuiTests(unittest.TestCase):
             self.action(tab.btn_export_excel, 'click')
             self.assertTrue(report.exists(), self.dialogs)
             entries = xml_followup.list_jobs()
-            self.assertEqual([row['lot'] for row in entries], ['NEWEST-', 'OLDER-'])
-            self.assertTrue(all(row['kind'] == xml_followup.TOP_IMAGE_JOB for row in entries))
+            self.assertCountEqual([(row['lot'], row['kind']) for row in entries], [
+                ('NEWEST-', xml_followup.TOP_IMAGE_JOB), ('NEWEST-', xml_followup.CODE_IMAGE_JOB),
+                ('OLDER-', xml_followup.TOP_IMAGE_JOB)])
             self.assertIsNone(xml_followup.claim())
-            identity = entries[0]['id']
+            identity = next(row['id'] for row in entries if row['lot'] == 'NEWEST-' and row['kind'] == xml_followup.TOP_IMAGE_JOB)
             self.action(tab.btn_download_top_images, 'click')
             self.assertIs(self.c.window.centralWidget().currentWidget(), history)
             self.assertEqual(history.selection_id(), identity)
@@ -176,6 +178,12 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(history.range_dialog.windowTitle(), '3% 이상 불량 이미지 다운로드')
             self.assertEqual(list(history.range_dialog.quantities), ['SM03'])
             history.range_dialog.reject()
+            self.tab(6)
+            self.action(tab.btn_download_code_images, 'click')
+            dialog = history.range_dialog
+            self.assertEqual(dialog.windowTitle(), '불량 코드 선택 다운로드')
+            self.assertEqual([dialog.code.itemText(i) for i in range(dialog.code.count())], ['SM03'])
+            dialog.reject()
 
     def test_prior_top_lookup_translation_error_becomes_retryable(self):
         from core import xml_followup
@@ -212,7 +220,7 @@ class GuiTests(unittest.TestCase):
             connect.assert_not_called()
             history.range_dialog.reject()
 
-    def test_en00_can_open_from_an_old_ot06_only_history_with_consistent_counts(self):
+    def test_code_selection_accepts_codes_outside_an_old_history(self):
         from core import xml_followup
 
         baseline = {'kind': xml_followup.IMAGE_JOB, 'strip_count': 20, 'total_units': 1600,
@@ -239,19 +247,22 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(row['status'], 'images_skipped')
             self.assertEqual(json.loads(row['details']), details)
             self.assertEqual(json.loads(row['xml']), payload)
-            self.action(history.en00_download, 'click')
+            self.action(history.code_download, 'click')
             dialog = history.range_dialog
-            self.assertEqual(dialog.windowTitle(), 'EN00 불량 이미지 다운로드')
-            self.assertEqual(list(dialog.quantities), ['EN00'])
-            self.assertTrue(any('원본 검사 XML' in label.text() for label in dialog.findChildren(W.QLabel)))
+            self.assertEqual(dialog.windowTitle(), '불량 코드 선택 다운로드')
+            self.assertTrue(dialog.code.isEditable())
             submit = next(button for button in dialog.findChildren(W.QPushButton) if button.text() == '다운로드')
             with patch.object(history, 'start_download') as start:
-                self.action(dialog.quantities['EN00'], 'input', '1')
+                self.action(dialog.code, 'edit-select', '../CP08')
+                self.action(submit, 'click')
+                start.assert_not_called()
+                self.action(dialog.code, 'edit-select', 'cp08')
+                self.action(dialog.quantity, 'input', '3')
                 self.action(submit, 'click')
                 job, request, amounts, combined = start.call_args.args
                 self.assertEqual(job['id'], identity)
-                self.assertEqual(request['raw_image_code'], 'EN00')
-                self.assertEqual(amounts, {'EN00': 1})
+                self.assertEqual(request['raw_image_code'], 'CP08')
+                self.assertEqual(amounts, {'CP08': 3})
                 self.assertTrue(combined)
             connect.assert_not_called()
 
@@ -259,13 +270,27 @@ class GuiTests(unittest.TestCase):
         from types import SimpleNamespace
 
         history = self.tab(11)
-        history.worker = SimpleNamespace(job={'lot': 'TEST-'}, quantities={'EN02': 7},
-                                         checked={'EN02': 4}, unavailable={'EN02': 2})
-        history.show_download_result({'EN02': 2}, cancelled=False)
+        history.worker = SimpleNamespace(job={'lot': 'TEST-'}, quantities={'EN02': 22},
+                                         checked={'EN02': 1}, unavailable={'EN02': 0},
+                                         raw_code='', report_counts={'EN02': 413}, report_targets={'EN02': 390},
+                                         process_counts={'EN02': {'FVI': 400, 'IVS': 13}},
+                                         xml_checked={'/a.xml', '/b.xml'}, xml_failed={'/b.xml'},
+                                         source_rows=[{'output_file': 'EN02/U13.png', 'nas_host': 'nas',
+                                                       'source_xml': '/data/AFVI2/M/TEST-/4/0269/sample_ivs.xml',
+                                                       'ivs_1': 'EN02', 'xml_element': 'P7', 'strip_id': 'TEST-0509',
+                                                       'unit_idx': '13', 'def_side': 'F', 'img_merge_idx': '1'}],
+                                         source_index=Path('DMT-image-sources-111.csv'))
+        history.show_download_result({'EN02': 1}, cancelled=False)
         status = history.download_status.text()
         self.assertIn('일부 이미지 저장 · TEST-', status)
-        self.assertIn('EN02 · 요청 세트 7 · 저장 세트 2', status)
-        self.assertIn('원본 코드 일치 후보 4 · 조명 부족 또는 읽기 실패 2', status)
+        self.assertIn('EN02 · 요청 세트 22 · 저장 세트 1 · 성적서 불량 Unit 413', status)
+        self.assertIn('성적서 조회 좌표 390 · 원본 코드 일치 후보 1 · 조명 부족 또는 읽기 실패 0', status)
+        self.assertIn('성적서 공정별 불량 Unit · FVI 400 · IVS 13', status)
+        self.assertIn('조회한 XML 2 · XML 읽기 또는 파싱 실패 1', status)
+        self.assertIn('DMT-image-sources-111.csv', status)
+        self.action(history.download_sources, 'click')
+        self.assertIn('/data/AFVI2/M/TEST-/4/0269/sample_ivs.xml', history.source_dialog.findChild(W.QTextEdit).toPlainText())
+        history.source_dialog.reject()
 
     def test_stale_disabled_and_reentrant_clicks_refresh_without_running_twice(self):
         tab = self.tab(6)

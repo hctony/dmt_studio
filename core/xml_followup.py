@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -16,7 +17,8 @@ IMAGE_JOB = 'image-lookup-v1'
 TOP_IMAGE_JOB = 'top-images-v1'
 EN00_IMAGE_JOB = 'en00-images-v1'
 EN00 = 'EN00'
-IMAGE_JOB_KINDS = {IMAGE_JOB, TOP_IMAGE_JOB, EN00_IMAGE_JOB}
+CODE_IMAGE_JOB = 'code-images-v1'
+IMAGE_JOB_KINDS = {IMAGE_JOB, TOP_IMAGE_JOB, EN00_IMAGE_JOB, CODE_IMAGE_JOB}
 COMBINED_IMAGE_JOB_KINDS = {TOP_IMAGE_JOB, EN00_IMAGE_JOB}
 LEGACY_TOP_LOOKUP_ERRORS = (
     "cannot access local variable '_' where it is not associated with a value",
@@ -37,11 +39,14 @@ def connect():
     return db
 
 
-def enqueue(model, summary, high_codes):
+def enqueue(model, summary, high_codes, *, report=None):
     high = {entry.split()[0] for entry in high_codes if entry and followup_code(entry.split()[0])}
     if not high:
         return None
     baseline = report_image_baseline(model, summary, high, IMAGE_JOB)
+    if report is not None:
+        baseline['code_counts'] = {code: count for code, count in ordered_report_codes(report) if code in high}
+        baseline['process_counts'] = image_process_counts(report, high)
     if baseline['image_assignments']:
         return store_job(model, summary['lot_id'], baseline, 'pending_images')
     return None
@@ -54,27 +59,47 @@ def register_top(model, summary, report):
         return None
     baseline = report_image_baseline(model, summary, {code for code, _ in ranking}, TOP_IMAGE_JOB)
     baseline['ranking'] = ranking
+    baseline['process_counts'] = image_process_counts(report, dict(ranking))
     versions = summary['report_trace'].get('file_versions', {})
     baseline['source_revision'] = sha256(json.dumps(versions, sort_keys=True).encode('utf-8')).hexdigest()
     state = 'pending_images' if baseline['image_assignments'] else 'images_missing'
     return store_job(model, summary['lot_id'], baseline, state)
 
 
-def register_en00(model, summary, *, allow_raw=False):
-    baseline = report_image_baseline(model, summary, {EN00}, EN00_IMAGE_JOB)
-    if not baseline['image_assignments']:
-        if not allow_raw:
-            return None
-        baseline['raw_image_code'] = EN00
-    return store_job(model, summary['lot_id'], baseline, 'pending_images')
+def source_image_code(value):
+    code = str(value or '').strip().upper()
+    return code if code != '0' and re.fullmatch(r'[A-Z0-9][A-Z0-9_-]{0,31}', code) else ''
+
+
+def register_code_selection(model, summary, report):
+    lot = str(summary['lot_id']).strip()
+    if not model or not lot:
+        raise ValueError('XML_FOLLOWUP_MISSING_MODEL_OR_LOT')
+    counts = {code: count for value, count in ordered_report_codes(report)
+              if (code := source_image_code(value))}
+    baseline = {'kind': CODE_IMAGE_JOB, 'strip_count': summary['total_strips'],
+                'total_units': summary['total_units'], 'scope': image_scope(summary), 'code_counts': counts,
+                'process_counts': image_process_counts(report, counts)}
+    return store_job(model, lot, baseline, 'pending_images')
 
 
 def image_codes(baseline):
+    if baseline.get('kind') == CODE_IMAGE_JOB:
+        return sorted(baseline.get('code_counts', {}))
     if baseline.get('kind') == EN00_IMAGE_JOB:
         return [EN00]
     codes = ([code for code, _ in baseline.get('ranking', [])]
              if baseline.get('kind') == TOP_IMAGE_JOB else baseline.get('high', []))
     return [code for code in codes if followup_code(code)]
+
+
+def image_report_counts(baseline):
+    return baseline.get('code_counts', dict(baseline.get('ranking', [])))
+
+
+def image_process_counts(report, codes):
+    return {code: row['process_breakdown'] for value, row in report.get('final_defects_by_code_including_bbt', {}).items()
+            if (code := source_image_code(excel_code(value))) in codes and row.get('process_breakdown')}
 
 
 def image_target_strips(baseline, codes):
@@ -116,13 +141,15 @@ def report_image_baseline(model, summary, codes, kind):
         if code in codes:
             assignments.setdefault(group['strip_id'], []).extend(
                 [x, y, code] for x, y in group['coords'])
-    scope = dict(summary.get('rework_scope') or {})
-    if scope.get('reuse_xml'):
-        # A TXT-only recheck keeps the original inspection XML eligible.
-        scope = {}
     return image_baseline({'kind': kind, 'strips': trace['selected_strip_ids'],
-                           'evidence': evidence, 'scope': scope, 'high': sorted(codes),
+                           'evidence': evidence, 'scope': image_scope(summary), 'high': sorted(codes),
                            'image_assignments': assignments, 'total_units': summary['total_units']})
+
+
+def image_scope(summary):
+    scope = dict(summary.get('rework_scope') or {})
+    # A TXT-only recheck keeps the original inspection XML eligible.
+    return {} if scope.get('reuse_xml') else scope
 
 
 def store_job(model, lot, baseline, status):
@@ -306,5 +333,5 @@ def image_records(baseline, records, *, require_source_code=False):
                 continue
         if require_source_code and record.ivs_1.strip().upper() != code.upper():
             continue
-        selected.append(replace(record, ivs_1=code))
+        selected.append(record if require_source_code else replace(record, ivs_1=code))
     return selected

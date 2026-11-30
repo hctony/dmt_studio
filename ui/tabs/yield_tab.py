@@ -135,7 +135,7 @@ class YieldTab(QWidget):
 
         if not self.report_ready():
             return
-        issues = export_issues(self.summary)
+        issues = [] if kind == xml_followup.CODE_IMAGE_JOB else export_issues(self.summary)
         if issues:
             QMessageBox.warning(self, _('이미지 조회 등록 실패'), '\n'.join(issues))
             return
@@ -144,10 +144,11 @@ class YieldTab(QWidget):
             report = build_yield_report_aggregation(self.summary, model)
             if kind == xml_followup.TOP_IMAGE_JOB:
                 identity = xml_followup.register_top(model, self.summary, report)
-            elif kind == xml_followup.EN00_IMAGE_JOB:
-                identity = xml_followup.register_en00(model, self.summary, allow_raw=True)
+            elif kind == xml_followup.CODE_IMAGE_JOB:
+                identity = xml_followup.register_code_selection(model, self.summary, report)
             else:
-                identity = xml_followup.enqueue(model, self.summary, [code for code, _count in high_rate_report_codes(report)])
+                identity = xml_followup.enqueue(model, self.summary, [code for code, _count in high_rate_report_codes(report)],
+                                                report=report)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             QMessageBox.warning(self, _('이미지 조회 등록 실패'), str(error))
             return
@@ -168,11 +169,11 @@ class YieldTab(QWidget):
         self.btn_top_images.clicked.connect(self.register_current_top_images)
         self.btn_download_top_images = QPushButton(_('TOP 3 불량 이미지 다운로드'))
         self.btn_download_high_images = QPushButton(_('3% 이상 불량 이미지 다운로드'))
-        self.btn_download_en00_images = QPushButton(_('EN00 불량 이미지 다운로드'))
+        self.btn_download_code_images = QPushButton(_('불량 코드 선택 다운로드'))
         image_actions = QHBoxLayout()
         for button, kind in ((self.btn_download_top_images, xml_followup.TOP_IMAGE_JOB),
                              (self.btn_download_high_images, xml_followup.IMAGE_JOB),
-                             (self.btn_download_en00_images, xml_followup.EN00_IMAGE_JOB)):
+                             (self.btn_download_code_images, xml_followup.CODE_IMAGE_JOB)):
             button.setProperty('dmt_presentation', 'defect-download-button')
             button.clicked.connect(lambda checked=False, mode=kind: self.download_current_images(mode))
             image_actions.addWidget(button)
@@ -901,14 +902,14 @@ class YieldTab(QWidget):
             high = result.get("high_rate_codes", [])
             if self.summary.get('total_strips'):
                 try:
-                    xml_followup.register_en00(self.model_in.text().strip(), self.summary)
+                    xml_followup.register_code_selection(self.model_in.text().strip(), self.summary, report)
                 except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
                     msg += '\n' + _('이미지 조회 등록 실패') + ': ' + str(error)
             if high:
                 msg += f"\n{_('3% 이상 불량')}: " + ", ".join(high)
             if high and self.summary.get('total_strips'):
                 try:
-                    if xml_followup.enqueue(self.model_in.text().strip(), self.summary, high):
+                    if xml_followup.enqueue(self.model_in.text().strip(), self.summary, high, report=report):
                         msg += '\n' + _('3% 이상 불량 이미지 조회는 후속 XML 검증 이력에서 확인할 수 있습니다.')
                 except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
                     msg += '\n' + _('이미지 조회 등록 실패') + ': ' + str(error)
