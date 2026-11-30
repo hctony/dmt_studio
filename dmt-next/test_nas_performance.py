@@ -250,7 +250,7 @@ class NasPerformanceTests(unittest.TestCase):
                     ('cached', baseline, True)):
                 with self.subTest(mode=mode):
                     job = {'model': 'M', 'lot': 'RX-', 'id': 'previous', 'xml': cached}
-                    worker = FollowupImageDownloadThread({}, {'EN02': 2}, self.root / mode, combined=True,
+                    worker = FollowupImageDownloadThread({}, {'EN02': 2}, self.root / mode,
                                                          job=job, baseline=plan)
                     worker.failed.connect(failures.append)
                     with patch('core.xml_followup.read_job', return_value={'xml': json.dumps(scan_results)}), patch(
@@ -266,7 +266,7 @@ class NasPerformanceTests(unittest.TestCase):
                     self.assertEqual({row['light_0_path'] for row in worker.source_rows},
                                      {f'{trial}/0269/Unit/U7/BC/p1_Sub2.bmp',
                                       f'{trial}/0270/Unit/U15/BC/p1_Sub2.bmp'})
-                    self.assertEqual(len(list((self.root / mode).rglob('*.png'))), 2)
+                    self.assertEqual(len(list((self.root / mode).rglob('*.bmp'))), 6)
 
     def test_bc_barcode_fallback_checks_same_folder_and_preserves_explicit_identity(self):
         for folder, barcode in (('1', 'RX-02'), ('2', '')):
@@ -281,7 +281,7 @@ class NasPerformanceTests(unittest.TestCase):
         unknown, = parse_ivs_xml('/trial/2/back_ivs.xml', session, self.ctx, '2')
         self.assertEqual((explicit.strip_id, unknown.strip_id), ('RX-02', 'UNKNOWN'))
 
-    def test_top_image_download_saves_one_png_per_complete_set_and_stops_at_quantity(self):
+    def test_download_saves_three_original_files_per_complete_set_and_stops_at_quantity(self):
         from PySide6.QtGui import QColor, QImage
         from PySide6.QtWidgets import QApplication
         from workers.ivs_workers import FollowupImageDownloadThread
@@ -304,7 +304,7 @@ class NasPerformanceTests(unittest.TestCase):
                 self.assertTrue(image.save(str(self.root / path.lstrip('/'))))
         sftp = self.session()
         worker = FollowupImageDownloadThread({'SM03': candidates, 'OT12': [replace(candidates[0], ivs_1='OT12')]},
-                                            {'SM03': 2, 'OT12': 1}, self.root / 'export', combined=True)
+                                            {'SM03': 2, 'OT12': 1}, self.root / 'export')
         counts, errors = [], []
         worker.completed.connect(lambda saved, cancelled: counts.append((saved, cancelled)))
         worker.failed.connect(errors.append)
@@ -313,26 +313,15 @@ class NasPerformanceTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(counts, [({'SM03': 2, 'OT12': 0}, False)])
         self.assertEqual(sftp.raw.reads, 6)
-        outputs = sorted((self.root / 'export').rglob('*.png'))
-        self.assertEqual(len(outputs), 2)
-        for path in outputs:
-            combined = QImage(str(path))
-            self.assertEqual((combined.width(), combined.height()), (384, 172))
-            self.assertEqual([combined.pixelColor(x, 169) for x in (125, 253, 381)],
-                             [QColor(color) for color in colors])
-
-        separate = FollowupImageDownloadThread({'SM03': candidates}, {'SM03': 1}, self.root / 'separate', combined=False)
-        with patch('workers.ivs_workers.connect', return_value=(SimpleNamespace(close=lambda: None), self.session())):
-            separate.run()
-        files = sorted((self.root / 'separate').rglob('*.png'))
-        self.assertEqual(len(files), 2)
-        self.assertTrue(files[0].name.endswith('_LIGHT_0.png'))
-        self.assertTrue(files[1].name.endswith('_LIGHT_1.png'))
-        with separate.source_index.open(encoding='utf-8-sig', newline='') as file:
+        with worker.source_index.open(encoding='utf-8-sig', newline='') as file:
             rows = list(csv.DictReader(file))
-        self.assertEqual([row['output_file'] for row in rows], [path.relative_to(separate.directory).as_posix() for path in files])
-        self.assertEqual([row['light_0_path'] for row in rows], ['/lighting/p0_Sub2.bmp', ''])
-        self.assertEqual([row['light_1_path'] for row in rows], ['', '/lighting/p0.bmp'])
+        self.assertEqual([row['light'] for row in rows], ['0', '1', '2'] * 2)
+        self.assertEqual(len(list(worker.directory.rglob('*.bmp'))), 6)
+        for row in rows:
+            file = worker.directory / row['output_file']
+            source = self.root / row['original_image'].lstrip('/')
+            self.assertEqual(file.read_bytes(), source.read_bytes())
+            self.assertIn(f"_LIGHT_{row['light']}", file.name)
 
     def test_cold_download_stops_before_other_trials_and_machines(self):
         from PySide6.QtGui import QColor, QImage
@@ -365,7 +354,7 @@ class NasPerformanceTests(unittest.TestCase):
         job = {'model': 'M', 'lot': 'RX-'}
         session = self.session()
         worker = FollowupImageDownloadThread({}, {'SM03': 1}, self.root / 'export',
-                                            combined=True, job=job, baseline=baseline)
+                                            job=job, baseline=baseline)
         saved, errors = [], []
         worker.completed.connect(lambda counts, _: saved.append(counts))
         worker.failed.connect(errors.append)
@@ -378,7 +367,7 @@ class NasPerformanceTests(unittest.TestCase):
         self.assertEqual(saved, [{'SM03': 1}])
         visited = {call.args[0] for call in listed.call_args_list + stats.call_args_list}
         self.assertFalse(any('AFVI2' in p or '/RX-/1' in p or '/RX-/9/1' in p for p in visited), visited)
-        self.assertEqual(len(list((self.root / 'export').rglob('*.png'))), 1)
+        self.assertEqual(len(list((self.root / 'export').rglob('*.bmp'))), 3)
 
     def test_selected_code_uses_literal_xml_evidence_and_stops_at_quota(self):
         from PySide6.QtGui import QColor, QImage
@@ -410,7 +399,7 @@ class NasPerformanceTests(unittest.TestCase):
         baseline = {'scope': {}, 'code_counts': {'OT06': 400}, 'raw_image_code': 'OT06'}
         job = {'model': 'M', 'lot': 'RX-'}
         session = self.session()
-        worker = FollowupImageDownloadThread({}, {'OT06': 1}, self.root / 'export', combined=True,
+        worker = FollowupImageDownloadThread({}, {'OT06': 1}, self.root / 'export',
                                              job=job, baseline=baseline)
         saved, errors = [], []
         worker.completed.connect(lambda counts, _cancelled: saved.append(counts))
@@ -430,22 +419,19 @@ class NasPerformanceTests(unittest.TestCase):
         self.assertFalse(any('AFVI3' in p or '/RX-/4/1' in p for p in visited), visited)
         self.assertEqual(len(worker.xml_checked), 4)
         self.assertEqual(worker.xml_failed, {'/data/AFVI2/M/RX-/4/0270/sample_ivs.xml'})
-        output = list((self.root / 'export' / 'OT06').glob('*.png'))
-        self.assertEqual(len(output), 1)
-        self.assertIn('RX-0509_U13_FC_p1_AFVI2_T4_0269', output[0].name)
         with worker.source_index.open(encoding='utf-8-sig', newline='') as file:
-            row, = csv.DictReader(file)
-        self.assertEqual(row['output_file'], f'OT06/{output[0].name}')
-        self.assertEqual(row['source_xml'], f'{sample}/sample_ivs.xml')
-        self.assertEqual(row['ivs_1'], 'ot06')
-        self.assertEqual(row['xml_element'], 'P7')
-        self.assertEqual(row['img_pt_x'], '17.5')
-        self.assertEqual([row[f'light_{i}_path'] for i in range(3)], photo_paths)
-        result = QImage(str(output[0]))
-        self.assertEqual(result.text('source_xml'), row['source_xml'])
-        self.assertEqual(result.text('ivs_1'), 'ot06')
-        self.assertEqual([result.pixelColor(x, 65) for x in (50, 114, 178)],
-                         [QColor(color) for color in ('red', 'green', 'blue')])
+            rows = list(csv.DictReader(file))
+        self.assertEqual([row['original_image'] for row in rows], photo_paths)
+        for row in rows:
+            output = worker.directory / row['output_file']
+            original = self.root / row['original_image'].lstrip('/')
+            self.assertIn('RX-0509_U13_FC_p1_AFVI2_T4_0269', output.name)
+            self.assertEqual(output.suffix, original.suffix)
+            self.assertEqual(output.read_bytes(), original.read_bytes())
+            self.assertEqual(row['source_xml'], f'{sample}/sample_ivs.xml')
+            self.assertEqual(row['ivs_1'], 'ot06')
+            self.assertEqual(row['xml_element'], 'P7')
+            self.assertEqual(row['img_pt_x'], '17.5')
 
     def test_report_download_includes_original_bc_code_outside_the_report_coordinates(self):
         import json
@@ -465,7 +451,7 @@ class NasPerformanceTests(unittest.TestCase):
         back = f'{trial}/1/S0001_BC_IVS.xml'
         (folder / 'S0001_FC_IVS.xml').write_text('<Root barcode="RX-01"><Unit>'
             '<P0 unit_idx="0" ivs_1="CP08"/><P1 unit_idx="1" ivs_1="EN02"/></Unit></Root>')
-        (folder / 'S0001_BC_IVS.xml').write_text('<Root><Unit>'
+        (folder / 'S0001_BC_IVS.xml').write_text('<Root barcode="0000"><Unit>'
             '<P2 unit_idx="2" ivs_1="EN02" def_side="B"/><P3 unit_idx="3" ivs_1="EN02" def_side="B"/></Unit></Root>')
         old_candidates = []
         for unit in range(4):
@@ -486,7 +472,7 @@ class NasPerformanceTests(unittest.TestCase):
         baseline = {'kind': xml_followup.TOP_IMAGE_JOB, 'scope': {}, 'evidence': {'RX-01': {'width': 4}},
                     'image_assignments': {'RX-01': [[1, 1, 'EN02'], [2, 1, 'EN02'], [3, 1, 'EN02']]}}
         session = self.session()
-        worker = FollowupImageDownloadThread({}, {'EN02': 3}, self.root / 'export', combined=True,
+        worker = FollowupImageDownloadThread({}, {'EN02': 3}, self.root / 'export',
                                              job={'id': 'old', 'model': 'M', 'lot': 'RX-', 'xml': True}, baseline=baseline)
         saved, errors = [], []
         worker.completed.connect(lambda counts, _cancelled: saved.append(counts))
@@ -507,18 +493,56 @@ class NasPerformanceTests(unittest.TestCase):
         photo_paths = [call.args[0] for call in opened.call_args_list if call.args[0].endswith('.bmp')]
         self.assertEqual(len(photo_paths), 6)
         self.assertTrue(all('/U1/FC/' in path or '/U3/BC/' in path for path in photo_paths))
-        outputs = list((self.root / 'export' / 'EN02').glob('*.png'))
-        self.assertEqual(len(outputs), 2)
+        outputs = list((self.root / 'export' / 'EN02').glob('*.bmp'))
+        self.assertEqual(len(outputs), 6)
         self.assertEqual([(row['source_xml'], row['unit_idx'], row['report_coordinate_match'])
-                          for row in worker.source_rows], [(front, '1', 'yes'), (back, '3', 'no')])
+                          for row in worker.source_rows[::3]], [(front, '1', 'yes'), (back, '3', 'no')])
 
-        manual = FollowupImageDownloadThread({}, {'EN02': 2}, self.root / 'manual', combined=True,
+        manual = FollowupImageDownloadThread({}, {'EN02': 2}, self.root / 'manual',
                                              job={'model': 'M', 'lot': 'RX-'},
                                              baseline={**baseline, 'raw_image_code': 'EN02'})
         with patch('core.nas.NAS_ROOT', '/data'), patch('core.nas.MACHINES', ['AFVI1']), patch(
                 'workers.ivs_workers.connect', return_value=(SimpleNamespace(close=lambda: None), self.session())):
             manual.run()
-        self.assertEqual(sorted(row['unit_idx'] for row in manual.source_rows), ['1', '3'])
+        self.assertEqual(sorted(row['unit_idx'] for row in manual.source_rows[::3]), ['1', '3'])
+
+    def test_original_folder_mode_saves_both_faces_without_any_defect_xml(self):
+        from PySide6.QtGui import QColor, QImage
+        from workers.ivs_workers import FollowupImageDownloadThread
+
+        for folder_name in ('AFVI2/M/RX-/4/0269/Unit/U15/BC', 'AFVI1/M/RX-/9/0162/Unit/U13/FC'):
+            folder = self.root / 'data' / folder_name
+            folder.mkdir(parents=True)
+            for name, color in zip(('p1_Sub2.BMP', 'p1.jpg', 'p1_Sub1.jpeg'), ('blue', 'green', 'red')):
+                image = QImage(64, 64, QImage.Format_RGB32)
+                image.fill(QColor(color))
+                self.assertTrue(image.save(str(folder / name)))
+        (self.root / 'data/AFVI3/M/RX-/7').mkdir(parents=True)
+        for face, wanted in (('', 2), ('BC', 1)):
+            session = self.session()
+            worker = FollowupImageDownloadThread({}, {'': wanted}, self.root / ('bc' if face else 'both'),
+                                                 job={'model': 'M', 'lot': 'RX-'},
+                                                 baseline={'browse_originals': True, 'image_face': face})
+            counts, errors = [], []
+            worker.completed.connect(lambda saved, _: counts.append(saved))
+            worker.failed.connect(errors.append)
+            with patch('core.nas.NAS_ROOT', '/data'), patch('core.nas.MACHINES', ['AFVI1', 'AFVI2', 'AFVI3']), patch(
+                    'workers.ivs_workers.connect', return_value=(SimpleNamespace(close=lambda: None), session)), patch.object(
+                    session.raw, 'listdir_attr', wraps=session.raw.listdir_attr) as listed:
+                worker.run()
+            self.assertEqual(errors, [])
+            self.assertEqual(counts, [{'': wanted}])
+            self.assertEqual(len(worker.source_rows), wanted * 3)
+            self.assertEqual({row['face'] for row in worker.source_rows}, {'BC'} if face else {'BC', 'FC'})
+            self.assertEqual(worker.source_rows[0]['unit_idx'], '15')
+            self.assertFalse(any('AFVI3' in call.args[0] for call in listed.call_args_list))
+            for row in worker.source_rows:
+                self.assertEqual(row['source_xml'], '')
+                self.assertEqual(row['ivs_1'], '')
+                output = worker.directory / row['output_file']
+                source = self.root / row['original_image'].lstrip('/')
+                self.assertEqual(output.suffix, source.suffix)
+                self.assertEqual(output.read_bytes(), source.read_bytes())
 
     def test_image_lookup_accepts_only_verified_bc_pairs_outside_the_bundle(self):
         from core.xml_image_lookup import iter_image_samples

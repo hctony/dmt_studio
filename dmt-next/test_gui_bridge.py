@@ -168,7 +168,7 @@ class GuiTests(unittest.TestCase):
                 save.assert_not_called()
                 self.action(dialog.quantities['SM03'], 'input', '1')
                 self.action(submit, 'click')
-                self.assertEqual(save.call_args.args[2:], ({'SM03': 1}, True))
+                self.assertEqual(save.call_args.args[2:], ({'SM03': 1},))
             old = json.loads(xml_followup.read_job(identity)['baseline'])
             old.update(kind=xml_followup.IMAGE_JOB, high=['OT06', 'SM03'])
             high_id = xml_followup.store_job('MODEL', 'NEWEST-', old, 'pending_images')
@@ -259,12 +259,42 @@ class GuiTests(unittest.TestCase):
                 self.action(dialog.code, 'edit-select', 'cp08')
                 self.action(dialog.quantity, 'input', '3')
                 self.action(submit, 'click')
-                job, request, amounts, combined = start.call_args.args
+                job, request, amounts = start.call_args.args
                 self.assertEqual(job['id'], identity)
                 self.assertEqual(request['raw_image_code'], 'CP08')
                 self.assertEqual(amounts, {'CP08': 3})
-                self.assertTrue(combined)
+                self.assertFalse(request['browse_originals'])
+                self.action(history.code_download, 'click')
+                originals = history.range_dialog
+                self.action(originals.originals, 'check', True)
+                self.action(originals.face, 'select', 1)
+                self.action(originals.quantity, 'input', '2')
+                submit = next(button for button in originals.findChildren(W.QPushButton) if button.text() == '다운로드')
+                self.action(submit, 'click')
+                _, request, amounts = start.call_args.args
+                self.assertTrue(request['browse_originals'])
+                self.assertEqual(request['image_face'], 'BC')
+                self.assertEqual(amounts, {'': 2})
             connect.assert_not_called()
+
+    def test_original_image_request_opens_without_a_report_or_history(self):
+        with patch.dict(os.environ, {'DMT_CACHE_DIR': str(self.root / 'cache')}):
+            history = self.tab(11)
+            self.action(history.model_filter, 'input', 'MODEL')
+            self.action(history.lot_filter, 'input', 'NEW-LOT-')
+            self.assertEqual(history.entries, [])
+            self.action(history.code_download, 'click')
+            dialog = history.range_dialog
+            self.action(dialog.originals, 'check', True)
+            submit = next(button for button in dialog.findChildren(W.QPushButton) if button.text() == '다운로드')
+            with patch.object(history, 'start_download') as start:
+                self.action(submit, 'click')
+            self.action(history.model_filter, 'input', '')
+            self.action(history.lot_filter, 'input', '')
+            entry, plan, amounts = start.call_args.args
+            self.assertEqual(entry, {'model': 'MODEL', 'lot': 'NEW-LOT-'})
+            self.assertTrue(plan['browse_originals'])
+            self.assertEqual(amounts, {'': 10})
 
     def test_partial_image_result_labels_requested_and_saved_sets_separately(self):
         from types import SimpleNamespace
@@ -272,7 +302,8 @@ class GuiTests(unittest.TestCase):
         history = self.tab(11)
         history.worker = SimpleNamespace(job={'lot': 'TEST-'}, quantities={'EN02': 22},
                                          checked={'EN02': 1}, unavailable={'EN02': 0},
-                                         raw_code='', report_counts={'EN02': 413}, report_targets={'EN02': 390},
+                                         raw_code='', browse_originals=False,
+                                         report_counts={'EN02': 413}, report_targets={'EN02': 390},
                                          process_counts={'EN02': {'FVI': 400, 'IVS': 13}},
                                          xml_checked={'/a.xml', '/b.xml'}, xml_failed={'/b.xml'}, baseline={},
                                          bc_xml_found={'/b.xml','/c.xml'}, bc_xml_eligible={'/b.xml'},
@@ -296,6 +327,34 @@ class GuiTests(unittest.TestCase):
         self.action(history.download_sources, 'click')
         self.assertIn('/data/AFVI2/M/TEST-/4/0269/sample_ivs.xml', history.source_dialog.findChild(W.QTextEdit).toPlainText())
         history.source_dialog.reject()
+
+    def test_saved_image_gallery_shows_three_files_and_moves_between_sets(self):
+        from types import SimpleNamespace
+        from PySide6.QtGui import QColor, QImage
+
+        history = self.tab(11)
+        rows = []
+        for index, side in enumerate(('BC', 'FC')):
+            for light, color in enumerate(('red', 'green', 'blue')):
+                file = self.root / f'{side}-{light}.bmp'
+                image = QImage(64, 64, QImage.Format_RGB32)
+                image.fill(QColor(color))
+                self.assertTrue(image.save(str(file)))
+                rows.append({'image_set': side, 'output_file': file.name, 'light': light, 'face': side,
+                             'strip_id': 'TEST-01', 'strip_folder': '0269', 'unit_idx': str(index),
+                             'img_merge_idx': '1', 'machine': 'AFVI2', 'trial': '4', 'ivs_1': ''})
+        history.worker = SimpleNamespace(directory=self.root, source_rows=rows)
+        history.download_gallery.show()
+        self.action(history.download_gallery, 'click')
+        gallery = history.gallery_dialog
+        self.assertIn('1 / 2 · TEST-01 · U0 · BC', gallery.caption.text())
+        self.assertEqual([self.c.widget(photo)['type'] for photo in gallery.photos], ['image'] * 3)
+        self.action(gallery.next, 'click')
+        self.assertIn('2 / 2 · TEST-01 · U1 · FC', gallery.caption.text())
+        self.assertFalse(gallery.next.isEnabled())
+        self.action(gallery.previous, 'click')
+        self.assertEqual(gallery.index, 0)
+        gallery.reject()
 
     def test_stale_disabled_and_reentrant_clicks_refresh_without_running_twice(self):
         tab = self.tab(6)
@@ -1125,7 +1184,7 @@ class GuiTests(unittest.TestCase):
                 results=[];errors=[];worker=cls('M','RX1234-',trial);worker.finished.connect(results.append);worker.failed.connect(errors.append);worker.run();self.assertFalse(errors,errors);self.assertTrue(results);payloads.append(results[0])
             self.assertEqual(payloads[1]['strip_ids'],['RX1234-01']);self.assertEqual(payloads[2]['duplicate_strip_count'],1)
             records=load_records_from_payload(payloads[0]);self.assertEqual(len(records),1)
-            dest=self.root/'images';result=[];worker=DownloadThread(records,str(dest),'SM03');worker.finished.connect(result.append);worker.run();self.assertEqual(result,[3]);self.assertEqual(len(list(dest.rglob('*.png'))),3)
+            dest=self.root/'images';result=[];worker=DownloadThread(records,str(dest),'SM03');worker.finished.connect(result.append);worker.run();self.assertEqual(result,[3]);self.assertEqual(len(list(dest.rglob('*.bmp'))),3)
 
     def test_code_preview_compares_original_xml_ski_and_selected_txt_in_gui(self):
         from core.models import DefectRecord

@@ -1,5 +1,6 @@
-from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QDialog,QWidget,QVBoxLayout,QFormLayout,QComboBox,QLineEdit,QLabel,QPushButton,QHBoxLayout,QMessageBox
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import QCheckBox,QDialog,QWidget,QVBoxLayout,QFormLayout,QComboBox,QLineEdit,QLabel,QPushButton,QHBoxLayout,QMessageBox
 from core.i18n import _
 
 
@@ -45,7 +46,7 @@ class ImageRangeDialog(QDialog):
 class FollowupImageRequestDialog(QDialog):
     submitted = Signal(dict)
 
-    def __init__(self, title, codes, *, combined, parent=None):
+    def __init__(self, title, codes, parent=None):
         super().__init__(parent)
         self.setProperty('dmt_presentation', 'image-range-dialog')
         self.setWindowTitle(title)
@@ -64,8 +65,7 @@ class FollowupImageRequestDialog(QDialog):
         code_note = QLabel(_('원본 XML의 ivs_1이 선택한 코드와 일치하는 이미지를 저장합니다.'))
         code_note.setWordWrap(True)
         layout.addWidget(code_note)
-        format_note = QLabel(_('세 조명을 PNG 한 장으로 저장합니다.') if combined else
-                             _('3% 이상 불량은 조명별 PNG로 저장합니다.'))
+        format_note = QLabel(_('조명 3장을 각각 원본 형식으로 저장합니다.'))
         format_note.setWordWrap(True)
         layout.addWidget(format_note)
         row = QHBoxLayout()
@@ -90,7 +90,7 @@ class FollowupImageRequestDialog(QDialog):
 
 
 class CodeImageRequestDialog(QDialog):
-    submitted = Signal(str, int)
+    submitted = Signal(str, int, str)
 
     def __init__(self, title, model, lot, codes, parent=None):
         super().__init__(parent)
@@ -98,6 +98,8 @@ class CodeImageRequestDialog(QDialog):
         self.setWindowTitle(title)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(f'{model} · {lot}'))
+        self.originals = QCheckBox(_('FC·BC 원본 폴더에서 직접 찾기'))
+        layout.addWidget(self.originals)
         fields = QWidget()
         form = QFormLayout(fields)
         self.code = QComboBox()
@@ -107,13 +109,19 @@ class CodeImageRequestDialog(QDialog):
         self.code.addItems(codes)
         self.code.setCurrentIndex(-1)
         self.code.lineEdit().setPlaceholderText(_('불량 코드 선택 또는 직접 입력'))
+        self.originals.toggled.connect(lambda checked: self.code.setEnabled(not checked))
+        self.face = QComboBox()
+        self.face.addItem(_('양면'), '')
+        self.face.addItem('BC', 'BC')
+        self.face.addItem('FC', 'FC')
         self.quantity = QLineEdit('10')
         form.addRow(_('불량코드'), self.code)
+        form.addRow(_('면'), self.face)
         form.addRow(_('요청 세트'), self.quantity)
         layout.addWidget(fields)
 
-        for message in ('목록에서 선택하거나 원본 XML의 불량 코드를 직접 입력하세요.',
-                        '세 조명을 PNG 한 장으로 저장합니다.'):
+        for message in ('코드를 선택하거나 원본 폴더에서 직접 찾으세요.',
+                        '조명 3장을 각각 원본 형식으로 저장합니다.'):
             note = QLabel(_(message))
             note.setWordWrap(True)
             layout.addWidget(note)
@@ -129,8 +137,8 @@ class CodeImageRequestDialog(QDialog):
     def choose(self):
         from core.xml_followup import source_image_code
 
-        code = source_image_code(self.code.currentText())
-        if not code:
+        code = '' if self.originals.isChecked() else source_image_code(self.code.currentText())
+        if not self.originals.isChecked() and not code:
             QMessageBox.warning(self, _('범위 확인'), _('유효한 불량 코드를 선택하거나 입력하세요.'))
             return
         try:
@@ -141,4 +149,73 @@ class CodeImageRequestDialog(QDialog):
             QMessageBox.warning(self, _('범위 확인'), _('받을 불량 코드에 1 이상의 세트 수를 입력하세요.'))
             return
         self.accept()
-        self.submitted.emit(code, quantity)
+        self.submitted.emit(code, quantity, self.face.currentData())
+
+
+class SavedImageSetsDialog(QDialog):
+    def __init__(self, directory, rows, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(_('저장한 이미지 보기'))
+        self.directory = directory
+        groups = {}
+        for row in rows:
+            groups.setdefault(row['image_set'], []).append(row)
+        self.sets = list(groups.values())
+        self.index = 0
+
+        layout = QVBoxLayout(self)
+        content = QWidget()
+        content.setProperty('dmt_presentation', 'saved-image-gallery')
+        layout.addWidget(content)
+        content_layout = QVBoxLayout(content)
+        self.caption = QLabel()
+        self.caption.setWordWrap(True)
+        content_layout.addWidget(self.caption)
+        lights = QHBoxLayout()
+        self.photos = []
+        for number in range(3):
+            panel = QWidget()
+            panel_layout = QVBoxLayout(panel)
+            panel_layout.addWidget(QLabel(f'LIGHT_{number}'))
+            photo = QLabel()
+            photo.setAlignment(Qt.AlignCenter)
+            photo.setProperty('dmt_image_slot', f'saved-light-{number}')
+            self.photos.append(photo)
+            panel_layout.addWidget(photo)
+            lights.addWidget(panel)
+        content_layout.addLayout(lights)
+        actions = QHBoxLayout()
+        self.previous = QPushButton(_('이전'))
+        self.previous.setProperty('dmt_presentation', 'saved-image-previous')
+        self.previous.clicked.connect(lambda: self.show_set(self.index - 1))
+        self.next = QPushButton(_('다음'))
+        self.next.setProperty('dmt_presentation', 'saved-image-next')
+        self.next.clicked.connect(lambda: self.show_set(self.index + 1))
+        close = QPushButton(_('닫기'))
+        close.clicked.connect(self.reject)
+        for button in (self.previous, self.next, close):
+            actions.addWidget(button)
+        content_layout.addLayout(actions)
+        self.resize(1100, 600)
+        self.show_set(0)
+
+    def show_set(self, index):
+        if not 0 <= index < len(self.sets):
+            return
+        self.index = index
+        rows = self.sets[index]
+        first = rows[0]
+        identity = first['strip_id'] if first['strip_id'] != 'UNKNOWN' else first['strip_folder']
+        self.caption.setText(f"{index + 1} / {len(self.sets)} · {identity} · U{first['unit_idx']} · "
+                             f"{first['face']} · p{first['img_merge_idx']} · {first['machine']}/T{first['trial']}"
+                             + (f" · {first['ivs_1']}" if first['ivs_1'] else ''))
+        for row in rows:
+            label = self.photos[row['light']]
+            pixmap = QPixmap(str(self.directory / row['output_file']))
+            label.setProperty('dmt_full_pixmap', pixmap)
+            if pixmap.isNull():
+                label.setText(_('이미지 없음'))
+            else:
+                label.setPixmap(pixmap.scaled(450, 450, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.previous.setEnabled(index > 0)
+        self.next.setEnabled(index + 1 < len(self.sets))

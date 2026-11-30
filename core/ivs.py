@@ -41,7 +41,7 @@ def find_ivs_files(strip_path: str, sftp: paramiko.SFTPClient) -> list[str]:
 
 def valid_barcode(value: str | None) -> str | None:
     value = (value or "").strip().upper()
-    return value if value and value != "UNKNOWN" else None
+    return value if value.strip("0-") and value != "UNKNOWN" else None
 
 
 def read_inspection_barcode(sftp, path, metadata=None, *, allow_full_read=False):

@@ -134,11 +134,17 @@ document.addEventListener('keydown',event=>{
   comparison.querySelector(key==='a'?'.its-compare-previous':'.its-compare-next')?.click();
   return;
  }
+ const gallery=overlays.filter(overlay=>overlay!==imageViewer?.overlay).at(-1)?.querySelector('.saved-image-gallery');
+ if(gallery){
+  event.preventDefault();
+  gallery.querySelector(key==='a'?'.saved-image-previous':'.saved-image-next')?.click();
+  return;
+ }
  if(snapshot?.root.index!==0||overlays.some(o=>o!==imageViewer?.overlay))return;
  event.preventDefault();window.studio.stepImage(key==='a'?-1:1).catch(error);
 });
 
 function syncImageViewer(){
- if(!imageViewer)return;let found;function walk(w){if(!w)return;if(w.type==='image'&&w.imageSlot===imageViewer.slot)found=w;for(const child of w.children||[])walk(child);walk(w.content);}walk(snapshot?.root);
+ if(!imageViewer)return;let found;function walk(w){if(!w)return;if(w.type==='image'&&w.imageSlot===imageViewer.slot)found=w;for(const child of w.children||[])walk(child);walk(w.content);}walk(snapshot?.root);for(const dialog of snapshot?.dialogs||[])walk(dialog.content);
  if(found){imageViewer.photo.src=found.src;imageViewer.photo.alt=tr('검사 이미지','檢查影像');}else{imageViewer.photo.removeAttribute('src');imageViewer.photo.alt=tr('이미지 불러오는 중…','正在載入影像…');}
 }

@@ -60,6 +60,10 @@ class XmlHistoryTab(QWidget):
         self.download_sources.clicked.connect(self.show_download_sources)
         self.download_sources.hide()
         actions.addWidget(self.download_sources)
+        self.download_gallery = QPushButton(_('저장한 이미지 보기'))
+        self.download_gallery.clicked.connect(self.show_saved_images)
+        self.download_gallery.hide()
+        actions.addWidget(self.download_gallery)
         actions.addStretch()
         layout.addLayout(actions)
         self.download_status = QLabel()
@@ -139,6 +143,13 @@ class XmlHistoryTab(QWidget):
         title = self.download_buttons[kind].text()
         row = self.table.currentRow()
         if not 0 <= row < len(self.entries):
+            model, lot = self.model_filter.text().strip(), self.lot_filter.text().strip()
+            if kind == xml_followup.CODE_IMAGE_JOB and model and lot:
+                from core.rework_scope import load
+
+                scope = xml_followup.image_scope({'rework_scope': load(model, lot)})
+                self.open_code_request({'model': model, 'lot': lot}, {'scope': scope})
+                return
             QMessageBox.information(self, title, _('이력에서 LOT를 선택하거나 수율 계산 화면에서 이미지를 여세요.'))
             return
         selected = self.entries[row]
@@ -156,7 +167,7 @@ class XmlHistoryTab(QWidget):
         self.open_image_request(identity)
 
     def open_image_request(self, identity, *, request_kind=None):
-        from ui.image_range import CodeImageRequestDialog, FollowupImageRequestDialog
+        from ui.image_range import FollowupImageRequestDialog
 
         if self.worker and self.worker.isRunning():
             return
@@ -174,34 +185,40 @@ class XmlHistoryTab(QWidget):
 
         baseline = json.loads(entry['baseline'])
         kind = request_kind or baseline.get('kind')
-        combined = kind in xml_followup.COMBINED_IMAGE_JOB_KINDS
         title = self.download_buttons.get(kind, self.high_download).text()
         if kind == xml_followup.CODE_IMAGE_JOB:
-            self.range_dialog = CodeImageRequestDialog(title, entry['model'], entry['lot'],
-                                                       xml_followup.image_codes(baseline), parent=self)
-            self.range_dialog.submitted.connect(
-                lambda code, size: self.start_download(entry, {**baseline, 'raw_image_code': code},
-                                                       {code: size}, True, title=title))
-            self.range_dialog.show()
+            self.open_code_request(entry, baseline)
             return
         codes = xml_followup.image_codes(baseline)
         if not codes:
             QMessageBox.information(self, title, _('선택한 유형에 다운로드할 불량 코드가 없습니다.'))
             return
-        self.range_dialog = FollowupImageRequestDialog(title, codes, combined=combined, parent=self)
+        self.range_dialog = FollowupImageRequestDialog(title, codes, parent=self)
         self.range_dialog.submitted.connect(
-            lambda quantities: self.start_download(entry, baseline, quantities, combined, title=title))
+            lambda quantities: self.start_download(entry, baseline, quantities, title=title))
         self.range_dialog.show()
 
-    def start_download(self, entry, baseline, quantities, combined, *, title=None):
+    def open_code_request(self, entry, baseline):
+        from ui.image_range import CodeImageRequestDialog
+
+        title = self.code_download.text()
+        self.range_dialog = CodeImageRequestDialog(title, entry['model'], entry['lot'],
+                                                   xml_followup.image_codes(baseline), parent=self)
+        self.range_dialog.submitted.connect(
+            lambda code, size, face: self.start_download(
+                entry, {**baseline, 'raw_image_code': code, 'browse_originals': not code, 'image_face': face},
+                {code: size}, title=title))
+        self.range_dialog.show()
+
+    def start_download(self, entry, baseline, quantities, *, title=None):
         from workers.ivs_workers import FollowupImageDownloadThread
 
         directory = QFileDialog.getExistingDirectory(self, _('이미지 저장 폴더'))
         if not directory or (self.worker and self.worker.isRunning()):
             return
         self.download_sources.hide()
-        self.worker = FollowupImageDownloadThread({}, quantities, directory, combined=combined,
-                                                   job=entry, baseline=baseline, title=title)
+        self.download_gallery.hide()
+        self.worker = FollowupImageDownloadThread({}, quantities, directory, job=entry, baseline=baseline, title=title)
         self.worker.completed.connect(self.show_download_result)
         self.worker.failed.connect(self.show_download_error)
         self.worker.finished.connect(self.download_finished)
@@ -235,30 +252,34 @@ class XmlHistoryTab(QWidget):
         else:
             title = _('일부 이미지 저장') if any(saved.values()) else _('저장한 이미지 없음')
         lines = [f'{title} · {self.worker.job["lot"]}']
+        ranked = not self.worker.raw_code and not self.worker.browse_originals
         for code, count in saved.items():
             requested = self.worker.quantities[code]
-            line = f"{code} · {_('요청 세트')} {requested} · {_('저장 세트')} {count}"
+            label = code or _('FC·BC 원본 이미지')
+            line = f"{label} · {_('요청 세트')} {requested} · {_('저장 세트')} {count}"
             report_units = self.worker.report_counts.get(code)
             if report_units is not None:
                 line += f" · {_('성적서 불량 Unit')} {report_units:,}"
             if count < requested:
-                if not self.worker.raw_code:
+                if ranked:
                     line += f" · {_('성적서 조회 좌표')} {self.worker.report_targets.get(code, 0):,}"
-                line += (f" · {_('원본 코드 일치 후보')} {self.worker.checked[code]}"
+                candidate = _('원본 이미지 후보') if self.worker.browse_originals else _('원본 코드 일치 후보')
+                line += (f" · {candidate} {self.worker.checked[code]}"
                          f" · {_('조명 부족 또는 읽기 실패')} {self.worker.unavailable[code]}")
             lines.append(line)
-            bc = (f"{code} · {_('BC 후보 세트')} {self.worker.bc_checked.get(code, 0):,}"
+            bc = (f"{label} · {_('BC 후보 세트')} {self.worker.bc_checked.get(code, 0):,}"
                   f" · {_('BC 저장 세트')} {self.worker.bc_saved.get(code, 0):,}")
-            if not self.worker.raw_code:
+            if ranked:
                 bc += f" · {_('성적서 좌표 일치 저장 세트')} {self.worker.report_matched.get(code, 0):,}"
             lines.append(bc)
             if count < requested and (processes := self.worker.process_counts.get(code)):
                 breakdown = ' · '.join(f'{process} {units:,}' for process, units in processes.items())
                 lines.append(f"{code} · {_('성적서 공정별 불량 Unit')} · {breakdown}")
-        lines.append(f"{_('조회한 XML')} {len(self.worker.xml_checked):,} · "
-                     f"{_('BC XML 발견')} {len(self.worker.bc_xml_found):,} · "
-                     f"{_('BC XML 조회')} {len(self.worker.bc_xml_checked):,} · "
-                     f"{_('XML 읽기 또는 파싱 실패')} {len(self.worker.xml_failed):,}")
+        if not self.worker.browse_originals:
+            lines.append(f"{_('조회한 XML')} {len(self.worker.xml_checked):,} · "
+                         f"{_('BC XML 발견')} {len(self.worker.bc_xml_found):,} · "
+                         f"{_('BC XML 조회')} {len(self.worker.bc_xml_checked):,} · "
+                         f"{_('XML 읽기 또는 파싱 실패')} {len(self.worker.xml_failed):,}")
         excluded = self.worker.bc_xml_found - self.worker.bc_xml_eligible
         if excluded:
             lines.append(f"{_('조회 범위에서 제외된 BC XML')} {len(excluded):,}")
@@ -273,26 +294,36 @@ class XmlHistoryTab(QWidget):
         self.show_source_status([_('다운로드 실패') + ' · ' + message.splitlines()[-1]])
 
     def show_source_status(self, lines):
-        self.download_sources.setVisible(bool(self.worker.source_rows))
+        has_images = bool(self.worker.source_rows)
+        self.download_sources.setText(_('원본 이미지 경로 보기') if self.worker.browse_originals else _('원본 XML 경로 보기'))
+        self.download_sources.setVisible(has_images)
+        self.download_gallery.setVisible(has_images)
         if self.worker.source_index:
-            lines.append(_('원본 XML 경로 목록') + ' · ' + self.worker.source_index.name)
+            label = _('원본 이미지 경로 목록') if self.worker.browse_originals else _('원본 XML 경로 목록')
+            lines.append(label + ' · ' + self.worker.source_index.name)
         self.set_download_status('\n'.join(lines))
+
+    def show_saved_images(self):
+        from ui.image_range import SavedImageSetsDialog
+
+        self.gallery_dialog = SavedImageSetsDialog(self.worker.directory, self.worker.source_rows, self)
+        self.gallery_dialog.show()
 
     def show_download_sources(self):
         rows = self.worker.source_rows
         self.source_dialog = dialog = QDialog(self)
-        dialog.setWindowTitle(_('원본 XML 경로 보기'))
+        dialog.setWindowTitle(self.download_sources.text())
         layout = QVBoxLayout(dialog)
         index = self.worker.source_index
         if index:
-            layout.addWidget(QLabel(_('원본 XML 경로 목록') + ' · ' + index.name))
+            layout.addWidget(QLabel(index.name))
         if len(rows) > 50:
             layout.addWidget(QLabel(_('처음 50개 파일을 표시합니다. 전체 경로는 CSV에 저장됩니다.')))
         paths = QTextEdit()
         paths.setReadOnly(True)
         paths.setProperty('dmt_literal_text', True)
         paths.setPlainText('\n\n'.join(
-            f"{row['output_file']}\n{row['nas_host']} · {row['source_xml']}\n"
+            f"{row['output_file']}\n{row['nas_host']} · {row['source_xml'] or row['original_image']}\n"
             f"ivs_1={row['ivs_1']} · {row['xml_element']} · {row['strip_id']} · "
             f"unit_idx={row['unit_idx']} · def_side={row['def_side']} · img_merge_idx={row['img_merge_idx']}"
             for row in rows[:50]))

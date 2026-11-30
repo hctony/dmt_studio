@@ -14,9 +14,8 @@ from itertools import chain
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSaveFile, QThread, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtGui import QImage
 
 from config import NAS_HOST
 from core.models import DefectRecord
@@ -327,22 +326,55 @@ class ImageLoaderThread(QThread):
                 ssh.close()
 
 
-def label_image(image, label):
-    image = image.convertToFormat(QImage.Format_RGB32)
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.TextAntialiasing)
-    font = QFont("Arial", max(14, image.width() // 45))
-    font.setBold(True)
-    painter.setFont(font)
-    text_rect = painter.fontMetrics().boundingRect(0, 0, image.width(), image.height(), Qt.TextWordWrap, label)
-    margin = 8
-    bg_rect = text_rect.adjusted(-margin, -margin, margin, margin)
-    bg_rect.moveTopLeft(bg_rect.topLeft())
-    painter.fillRect(bg_rect, QColor(0, 0, 0, 180))
-    painter.setPen(QColor(255, 255, 255))
-    painter.drawText(text_rect.adjusted(0, 0, margin, margin), Qt.TextWordWrap, label)
-    painter.end()
-    return image
+def read_lighting_set(sftp, paths, should_stop=None):
+    if len(paths) < 3 or not all(paths[:3]):
+        return []
+    resolved = []
+    images = []
+    try:
+        for path in paths[:3]:
+            check_cancelled(should_stop)
+            if getattr(sftp, '_dmt_scan_session', False) is True:
+                path = sftp.resolve_image(path)
+                sftp.metadata(path)
+            resolved.append(path)
+        if len(set(resolved)) != 3:
+            return []
+        for path in resolved:
+            check_cancelled(should_stop)
+            with sftp.open(path, 'rb') as source:
+                body = source.read()
+            if not body or QImage.fromData(body).isNull():
+                return []
+            images.append((path, body))
+    except (FileNotFoundError, PermissionError):
+        return []
+    return images
+
+
+def write_lighting_set(directory, name, images):
+    directory.mkdir(parents=True, exist_ok=True)
+    staging = {}
+    published = []
+    try:
+        for number, (remote_path, body) in enumerate(images):
+            output = directory / f'{name}_LIGHT_{number}{Path(remote_path).suffix}'
+            temporary = output.with_name('.' + output.name + '.tmp')
+            staging[output] = temporary
+            temporary.write_bytes(body)
+        for output, temporary in staging.items():
+            temporary.replace(output)
+            published.append(output)
+    except OSError:
+        for output in published:
+            with suppress(OSError):
+                output.unlink()
+        raise
+    finally:
+        for temporary in staging.values():
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+    return published
 
 
 class DownloadThread(QThread):
@@ -356,50 +388,27 @@ class DownloadThread(QThread):
         self.save_dir = save_dir
         self.defect_code = defect_code
 
-    def annotated_image_bytes(self, data: bytes, label: str) -> bytes:
-        image = QImage.fromData(data)
-        if image.isNull():
-            return data
-        image = label_image(image, label)
-        buffer = QByteArray()
-        qbuffer = QBuffer(buffer)
-        qbuffer.open(QIODevice.WriteOnly)
-        image.save(qbuffer, "PNG")
-        return bytes(buffer)
-
     def run(self) -> None:
         ssh = sftp = None
         saved = 0
         try:
             ssh, sftp = connect()
             out_dir = Path(self.save_dir) / sanitize_filename(self.defect_code)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            used_names: set[str] = set()
+            run_id = uuid4().hex[:12]
             for i, record in enumerate(self.records, start=1):
-                for light, remote_path in zip(("LIGHT_0", "LIGHT_1", "LIGHT_2"), record.images):
-                    base_name = sanitize_filename(
+                images = read_lighting_set(sftp, record.images)
+                if images:
+                    name = sanitize_filename(
                         f"{record.lot}_{record.strip_id}_U{record.unit_idx}_{record.face}_p{record.img_merge_idx}_"
-                        f"{light}_{record.machine}_T{record.trial}_{record.strip_folder}_{record.ivs_1}_{i:04d}"
+                        f"{record.machine}_T{record.trial}_{record.strip_folder}_{record.ivs_1}_{run_id}_{i:04d}"
                     )
-                    file_name = f"{base_name}.png"
-                    suffix = 1
-                    while file_name in used_names or (out_dir / file_name).exists():
-                        file_name = f"{base_name}_{suffix:02d}.png"
-                        suffix += 1
-                    used_names.add(file_name)
-                    out_file = out_dir / file_name
                     try:
-                        if getattr(sftp,'_dmt_scan_session',False) is True:remote_path=sftp.resolve_image(remote_path)
-                        with sftp.open(remote_path, "rb") as remote_fh:
-                            data = remote_fh.read()
-                        label = (
-                            f"LOT: {record.lot}\nStrip: {record.strip_id}\nUnit: {record.unit_idx}  "
-                            f"Light: {light}\nCode: {record.ivs_1}  {record.machine} T{record.trial}"
-                        )
-                        out_file.write_bytes(self.annotated_image_bytes(data, label))
-                        saved += 1
-                    except Exception as exc:
-                        self.progress.emit(f"저장 실패: {remote_path} ({exc})")
+                        saved += len(write_lighting_set(out_dir, name, images))
+                    except OSError as error:
+                        self.progress.emit(f'{name} · {error}')
+                else:
+                    self.progress.emit(f"{record.strip_id} U{record.unit_idx} {record.face} · "
+                                       + _('조명 부족 또는 읽기 실패'))
                 self.progress.emit(f"{i}/{len(self.records)} 다운로드")
             self.finished.emit(saved)
         except Exception:
@@ -418,13 +427,20 @@ class FollowupImageDownloadThread(QThread):
     failed = Signal(str)
     dmt_background = True
 
-    def __init__(self, candidates, quantities, directory, *, combined, job=None, baseline=None, title=None):
+    def __init__(self, candidates, quantities, directory, *, job=None, baseline=None, title=None):
         super().__init__()
         self.candidates = candidates
         self.baseline = baseline or {}
+        self.browse_originals = bool(self.baseline.get('browse_originals'))
+        self.face = self.baseline.get('image_face', '')
         self.raw_code = source_image_code(self.baseline.get('raw_image_code'))
-        self.quantities = {code: size for code, size in quantities.items()
-                           if size > 0 and (code == self.raw_code if self.raw_code else followup_code(code))}
+        if self.browse_originals:
+            codes = {''}
+        elif self.raw_code:
+            codes = {self.raw_code}
+        else:
+            codes = {code for code in quantities if followup_code(code)}
+        self.quantities = {code: size for code, size in quantities.items() if code in codes and size > 0}
         self.checked = dict.fromkeys(self.quantities, 0)
         self.unavailable = dict.fromkeys(self.quantities, 0)
         self.xml_checked = set()
@@ -441,14 +457,13 @@ class FollowupImageDownloadThread(QThread):
         self.report_targets = Counter(code for rows in self.baseline.get('image_assignments', {}).values()
                                       for _, _, code in rows)
         self.directory = Path(directory)
-        self.combined = combined
         self.job = job
         self.source_rows = []
         self.source_index = None
         self.cancel = threading.Event()
         self.ssh = None
         self.run_id = uuid4().hex[:12]
-        title = title or ('TOP 3 불량 이미지 다운로드' if combined else '3% 이상 불량 이미지 다운로드')
+        title = title or '이미지 다운로드'
         self.dmt_progress = {'stage': _(title), 'value': 0, 'max': sum(self.quantities.values()), 'detail': ''}
 
     def stop(self):
@@ -467,55 +482,6 @@ class FollowupImageDownloadThread(QThread):
         self.ssh = ssh
         check_cancelled(self.cancel.is_set)
 
-    def read_images(self, sftp, record):
-        paths = []
-        for number, path in enumerate(record.images[:3]):
-            if not path:
-                continue
-            check_cancelled(self.cancel.is_set)
-            try:
-                if getattr(sftp, '_dmt_scan_session', False) is True:
-                    path = sftp.resolve_image(path)
-                    sftp.metadata(path)
-                paths.append((number, path))
-            except (FileNotFoundError, PermissionError):
-                continue
-        if self.combined and len({path for _, path in paths}) != 3:
-            return []
-        images = []
-        for number, path in paths:
-            check_cancelled(self.cancel.is_set)
-            try:
-                with sftp.open(path, 'rb') as source:
-                    image = QImage.fromData(source.read())
-                if not image.isNull():
-                    images.append((number, path, image))
-            except (FileNotFoundError, PermissionError):
-                continue
-        return images if not self.combined or len(images) == 3 else []
-
-    def compose(self, record, images):
-        header_height = 44
-        combined = QImage(sum(image.width() for _, _, image in images),
-                          max(image.height() for _, _, image in images) + header_height,
-                          QImage.Format_RGB32)
-        if combined.isNull():
-            raise OSError('IMAGE_COMPOSITION_FAILED')
-        combined.fill(Qt.black)
-        painter = QPainter(combined)
-        font = QFont('Arial')
-        font.setPixelSize(14)
-        painter.setFont(font)
-        painter.setPen(Qt.white)
-        painter.drawText(6, 17, f'{record.lot} · {record.strip_id} · U{record.unit_idx} · {record.face} · {record.ivs_1}')
-        left = 0
-        for number, _, image in images:
-            painter.drawText(left + 6, 38, f'LIGHT_{number}')
-            painter.drawImage(left, header_height, image)
-            left += image.width()
-        painter.end()
-        return combined
-
     def matches_report(self, record):
         strip = record.strip_id
         rows = self.baseline.get('image_assignments', {}).get(strip)
@@ -526,7 +492,7 @@ class FollowupImageDownloadThread(QThread):
         return bool(image_records(sample, [record], require_source_code=True))
 
     def save_images(self, record, images, code, index, report_match):
-        folder = self.directory / sanitize_filename(code)
+        folder = self.directory / (sanitize_filename(code) if code else record.face)
         folder.mkdir(parents=True, exist_ok=True)
         name = sanitize_filename(f'{record.lot}_{record.strip_id}_U{record.unit_idx}_{record.face}_'
                                  f'p{record.img_merge_idx}_{record.machine}_T{record.trial}_{record.strip_folder}_'
@@ -538,38 +504,18 @@ class FollowupImageDownloadThread(QThread):
             'img_merge_idx': record.img_merge_idx, 'machine': record.machine, 'trial': record.trial,
             'strip_folder': record.strip_folder, 'nas_host': NAS_HOST, 'source_xml': record.source_xml,
             'report_coordinate_match': '' if report_match is None else 'yes' if report_match else 'no',
-            'strip_pt_x': record.strip_pt_x, 'strip_pt_y': record.strip_pt_y,
-            'img_pt_x': record.img_pt_x, 'img_pt_y': record.img_pt_y,
+            'strip_pt_x': record.strip_pt_x if record.source_xml else '',
+            'strip_pt_y': record.strip_pt_y if record.source_xml else '',
+            'img_pt_x': record.img_pt_x if record.source_xml else '',
+            'img_pt_y': record.img_pt_y if record.source_xml else '',
         }
-        if self.combined:
-            outputs = [(name, self.compose(record, images), [(number, path) for number, path, _ in images])]
-        else:
-            outputs = [(f'{name}_LIGHT_{number}', label_image(image, (
-                f'LOT: {record.lot}\nStrip: {record.strip_id}\nUnit: {record.unit_idx}  '
-                f'Light: LIGHT_{number}\nCode: {record.ivs_1}  {record.machine} T{record.trial}')), [(number, path)])
-                for number, path, image in images]
-        for filename, image, paths in outputs:
-            output = folder / (filename + '.png')
-            lights = dict(paths)
-            row = {'output_file': output.relative_to(self.directory).as_posix(), **source,
-                   **{f'light_{number}_path': lights.get(number, '') for number in range(3)}}
-            for field, value in row.items():
-                if value != '':
-                    image.setText(field, str(value))
-            staging = folder / ('.' + filename + '.tmp')
-            destination = QSaveFile(str(staging))
-            if not destination.open(QIODevice.WriteOnly):
-                raise OSError(destination.errorString())
-            if not image.save(destination, 'PNG'):
-                destination.cancelWriting()
-                raise OSError(destination.errorString())
-            if not destination.commit():
-                raise OSError(destination.errorString())
-            try:
-                staging.replace(output)
-                self.source_rows.append(row)
-            finally:
-                staging.unlink(missing_ok=True)
+        paths = write_lighting_set(folder, name, images)
+        for number, (output, (remote_path, _body)) in enumerate(zip(paths, images)):
+            self.source_rows.append({
+                'output_file': output.relative_to(self.directory).as_posix(), 'image_set': name,
+                'light': number, **source, 'original_image': remote_path,
+                **{f'light_{i}_path': path for i, (path, _) in enumerate(images)},
+            })
 
     def save_source_index(self):
         if not self.source_rows:
@@ -615,7 +561,7 @@ class FollowupImageDownloadThread(QThread):
         return records
 
     def cached_records(self):
-        if not self.job or not self.job.get('xml') or self.raw_code:
+        if not self.job or not self.job.get('xml') or self.raw_code or self.browse_originals:
             return chain.from_iterable(self.candidates.get(code, ()) for code in self.quantities)
         from core import xml_followup
         from core.ivs import load_records_from_payload
@@ -628,7 +574,7 @@ class FollowupImageDownloadThread(QThread):
         return (group[0] for code in self.quantities for group in catalog.by_code.get(code, []))
 
     def run(self):
-        from core.xml_image_lookup import iter_image_samples, iter_verified_cached_samples
+        from core.xml_image_lookup import iter_image_samples, iter_original_image_sets, iter_verified_cached_samples
 
         sftp = failure = None
         saved = dict.fromkeys(self.quantities, 0)
@@ -644,24 +590,31 @@ class FollowupImageDownloadThread(QThread):
             self.ssh, sftp = connect(on_client=self.set_client)
             if getattr(sftp, '_dmt_scan_session', False) is True:
                 sftp.should_stop = self.cancel.is_set
-            if self.job and self.job.get('xml') and not self.raw_code:
+            if self.job and self.job.get('xml') and not self.raw_code and not self.browse_originals:
                 cached = iter_verified_cached_samples(
                     sftp, self.job['model'], self.job['lot'], self.baseline, cached, remaining,
                     self.cancel.is_set, self.progress, parse_xml=self.parse_image_xml)
-            extra = iter_image_samples(sftp, self.job['model'], self.job['lot'], self.baseline,
-                                       remaining, self.cancel.is_set, self.progress,
-                                       parse_xml=self.parse_image_xml, observe_xml=self.observe_xml) if self.job else ()
+            extra = ()
+            if self.job:
+                if self.browse_originals:
+                    extra = iter_original_image_sets(sftp, self.job['model'], self.job['lot'],
+                                                     self.baseline.get('scope', {}), self.face,
+                                                     self.cancel.is_set, self.progress)
+                else:
+                    extra = iter_image_samples(sftp, self.job['model'], self.job['lot'], self.baseline,
+                                               remaining, self.cancel.is_set, self.progress,
+                                               parse_xml=self.parse_image_xml, observe_xml=self.observe_xml)
             for record in chain(cached, extra):
                 check_cancelled(self.cancel.is_set)
                 code = record.ivs_1.strip().upper()
-                if code not in remaining:
+                if code not in remaining or (self.face and record.face != self.face):
                     continue
                 key = image_key(record)
                 if key in used:
                     continue
                 used.add(key)
                 self.progress(f'{code} · {record.strip_id} · {record.machine}/{record.trial}')
-                images = self.read_images(sftp, record)
+                images = read_lighting_set(sftp, record.images, self.cancel.is_set)
                 self.checked[code] += 1
                 if record.face == 'BC':
                     self.bc_checked[code] += 1
@@ -669,7 +622,7 @@ class FollowupImageDownloadThread(QThread):
                     self.unavailable[code] += 1
                     continue
                 check_cancelled(self.cancel.is_set)
-                report_match = self.matches_report(record) if self.job and not self.raw_code else None
+                report_match = self.matches_report(record) if self.job and not self.raw_code and code else None
                 self.save_images(record, images, code, saved[code] + 1, report_match)
                 saved[code] += 1
                 if record.face == 'BC':

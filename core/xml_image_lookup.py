@@ -1,20 +1,108 @@
 """Locate and parse only the inspection XML needed by a report's image targets."""
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import asdict
 from pathlib import PurePosixPath
+import re
+import stat
 
+from config import IMAGE_EXTENSIONS
 from core import nas
 from core.cancellation import check_cancelled
 from core.image_catalog import ImageCatalog
 from core.ivs import find_ivs_files, paired_front_xml, paired_strip_barcode, parse_ivs_xml, read_inspection_barcode
 from core.ivs_latest import epoch_key, select_latest
-from core.models import TrialContext
+from core.models import DefectRecord, TrialContext
 from core.nas import (
     find_fc_file, folder_index, iter_dirs, iter_lot_trials, list_lot_trials, load_valid_bundle_indexes, recent_dirs,
 )
 from core.rework_scope import cutoff
 from core.utils import lot_from_strip_id
 from core.xml_followup import image_records, source_image_code
+
+
+_LIGHTING_STEM = re.compile(r"p(\d+)(?:_(sub[12]))?", re.IGNORECASE)
+_LIGHTING_NUMBER = {"sub2": 0, "": 1, "sub1": 2}
+
+
+def _validate_lot(model, lot):
+    if any(not value or value in {'.', '..'} or '/' in value or '\\' in value for value in (model, lot)):
+        raise ValueError('Invalid model or LOT')
+
+
+def _original_lighting_groups(sftp, face_path, after):
+    try:
+        entries = sftp.listdir_attr(face_path)
+    except (FileNotFoundError, PermissionError):
+        return
+    groups = defaultdict(dict)
+    for entry in sorted(entries, key=lambda item: item.filename):
+        if not stat.S_ISREG(entry.st_mode) or (after and (entry.st_mtime or 0) < after):
+            continue
+        name = PurePosixPath(entry.filename)
+        match = _LIGHTING_STEM.fullmatch(name.stem)
+        extension = name.suffix.lower()
+        if not match or extension not in IMAGE_EXTENSIONS:
+            continue
+        pair = groups[match[1]]
+        light = _LIGHTING_NUMBER[(match[2] or "").lower()]
+        priority = IMAGE_EXTENSIONS.index(extension)
+        if light not in pair or priority < pair[light][0]:
+            pair[light] = (priority, f'{face_path}/{entry.filename}')
+    for index, lights in sorted(groups.items(), key=lambda row: int(row[0])):
+        if len(lights) == 3:
+            yield index, [lights[number][1] for number in range(3)]
+
+
+def _iter_original_face(sftp, model, lot, face, after, should_stop, progress):
+    lot_key = lot.strip().upper().rstrip('-')
+    for context in iter_lot_trials(model, lot, sftp, should_stop, newest_first=True):
+        for folder in recent_dirs(sftp, context.path):
+            check_cancelled(should_stop)
+            if folder_index(folder) is None:
+                continue
+            progress(f'{lot} · {context.machine}/{context.trial}/{folder}')
+            root = f'{context.path}/{folder}'
+            directories = {name.casefold(): name for name in iter_dirs(sftp, root)}
+            locations = []
+            if unit := directories.get('unit'):
+                unit_root = f'{root}/{unit}'
+                locations.extend(('Unit', name[1:], f'{unit_root}/{name}') for name in iter_dirs(sftp, unit_root)
+                                 if re.fullmatch(r'U\d+', name, re.IGNORECASE))
+            if dummy := directories.get('dummy'):
+                locations.append(('Dummy', '-1', f'{root}/{dummy}'))
+            barcode = None
+            for container, unit_idx, location in locations:
+                check_cancelled(should_stop)
+                sides = {name.upper(): name for name in iter_dirs(sftp, location)}
+                if face not in sides:
+                    continue
+                for merge_index, paths in _original_lighting_groups(sftp, f'{location}/{sides[face]}', after):
+                    if barcode is None:
+                        front = find_fc_file(root, folder, sftp)
+                        value = read_inspection_barcode(sftp, front, allow_full_read=True) if front else None
+                        barcode = (value if value and lot_from_strip_id(value).rstrip('-') == lot_key
+                                   else 'UNKNOWN')
+                    yield DefectRecord(
+                        strip_id=barcode, machine=context.machine, model=model, lot=lot, trial=context.trial,
+                        strip_folder=folder, container=container, face=face, unit_idx=unit_idx,
+                        img_merge_idx=merge_index, ivs_1='', code_main='', code_sub='', def_side=face,
+                        strip_pt_x=0, strip_pt_y=0, img_pt_x=0, img_pt_y=0, source_xml='', images=paths,
+                    )
+
+
+def iter_original_image_sets(sftp, model, lot, scope, face, should_stop, progress):
+    """Browse existing defect crops, alternating the requested sides."""
+    _validate_lot(model, lot)
+    sftp.should_stop = should_stop
+    after = cutoff(scope)
+    faces = (face,) if face in {'FC', 'BC'} else ('BC', 'FC')
+    streams = deque(_iter_original_face(sftp, model, lot, side, after, should_stop, progress) for side in faces)
+    while streams:
+        stream = streams.popleft()
+        record = next(stream, None)
+        if record is not None:
+            yield record
+            streams.append(stream)
 
 
 def _file_metadata(sftp, paths, after):
@@ -50,8 +138,7 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
     raw_code = source_image_code(baseline.get('raw_image_code'))
     if not remaining_codes or (raw_code and raw_code not in remaining_codes):
         return
-    if any(not value or value in {'.', '..'} or '/' in value or '\\' in value for value in (model, lot)):
-        raise ValueError('Invalid model or LOT')
+    _validate_lot(model, lot)
     sftp.should_stop = should_stop
     sftp._dmt_lazy_images = True
     after = cutoff(baseline.get('scope', {}))
