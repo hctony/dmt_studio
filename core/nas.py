@@ -142,6 +142,15 @@ def face_from_def_side(def_side: str) -> str:
     return "FC"
 
 
+def ivs_filename_face(xml_path: str) -> str | None:
+    name = xml_path.rsplit("/", 1)[-1].lower()
+    if name.endswith("_ivs.xml"):
+        face = name.removesuffix("_ivs.xml").rsplit("_", 1)[-1].upper()
+        if face in {"FC", "BC"}:
+            return face
+    return None
+
+
 def image_candidates(base_without_ext: str) -> list[str]:
     paths: list[str] = []
     for suffix in ("_Sub2", "", "_Sub1"):
@@ -227,12 +236,15 @@ def find_fc_file(strip_path: str, strip_folder: str, sftp: paramiko.SFTPClient, 
     except FileNotFoundError:
         return None
     targets = fc_name_variants(strip_folder)
-    for attr in entries:
-        if stat.S_ISDIR(attr.st_mode):
-            continue
-        name = attr.filename.lower()
+    files = [attr.filename for attr in entries if not stat.S_ISDIR(attr.st_mode)]
+    for filename in files:
+        name = filename.lower()
         if name in targets or name.endswith("_fc.xml"):
-            return f"{strip_path}/{attr.filename}"
+            return f"{strip_path}/{filename}"
+    front_targets = {name.removesuffix(".xml") + "_ivs.xml" for name in targets}
+    front = next((filename for filename in files if filename.lower() in front_targets), None)
+    if front:
+        return f"{strip_path}/{front}"
     if depth >= 2:
         return None
     for attr in entries:

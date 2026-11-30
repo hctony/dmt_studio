@@ -32,20 +32,16 @@ def _file_metadata(sftp, paths, after):
 
 def _folder_barcodes(sftp, context, folder, files):
     by_barcode = defaultdict(list)
-    unknown = []
+    unidentified = False
+    strip_path = f'{context.path}/{folder}'
     known = {path: read_inspection_barcode(sftp, path, metadata) for path, metadata in files.items()}
     for path, barcode in known.items():
+        barcode = barcode or paired_strip_barcode(sftp, strip_path, folder, path, known)
         if barcode:
             by_barcode[barcode].append(path)
         else:
-            unknown.append(path)
-    if unknown:
-        barcode = paired_strip_barcode(sftp, f'{context.path}/{folder}', folder, known)
-        if barcode:
-            by_barcode[barcode].extend(unknown)
-        else:
-            return by_barcode, True
-    return by_barcode, False
+            unidentified = True
+    return by_barcode, unidentified
 
 
 def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop, progress, *, parse_xml=parse_ivs_xml):

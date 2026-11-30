@@ -185,29 +185,34 @@ class NasPerformanceTests(unittest.TestCase):
         trial = '/data/AFVI2/M/RX-/4'
         root = self.root / trial.lstrip('/')
         expected = {}
-        for folder, strip, unit, back_barcode in (
-                ('0269', 'RX-0109', 35, ''), ('0270', 'RX-0502', 15, ' barcode="UNKNOWN"')):
+        for folder, strip, unit in (('0269', 'RX-0109', 7), ('0270', 'RX-0502', 15)):
             local = root / folder
             photos = local / f'Unit/U{unit}/BC'
             photos.mkdir(parents=True)
-            front = local / f'{folder}_fc_ivs.xml'
-            front.write_text(f'<Root barcode=" {strip.lower()} "><Unit>'
-                             f'<P0 unit_idx="{unit}" ivs_1="SM03" def_side="F"/></Unit></Root>')
+            front = local / f'S{folder}_FC_IVS.xml'
             if folder == '0269':
-                (local / f'{folder}_fc.xml').write_text(f'<Root barcode="{strip}"/>', encoding='utf-16')
-            back = local / f'{folder}_bc_ivs.xml'
-            back.write_text(f'<Root{back_barcode}><Unit>'
-                            f'<P7 unit_idx="{unit}" ivs_1="EN02" def_side="B"/></Unit></Root>')
+                front_points = '<U2 mergecnt="0" defectcnt="0"><P0 unit_idx="1" ivs_1="0"/></U2>'
+                # The matching FC_IVS header takes priority over separate folder metadata.
+                (local / f'S{folder}_fc.xml').write_text('<Root barcode="RX-OLD"/>', encoding='utf-16')
+                back_points = ''.join(f'<P{i} unit_idx="{unit}" ivs_1="EN02" def_side="B" '
+                                      f'img_merge_idx="1" img_pt_y="{i * 10}"/>'
+                                      for i in (1, 2))
+            else:
+                front_points = f'<P0 unit_idx="{unit}" ivs_1="SM03" def_side="F"/>'
+                back_points = f'<P1 unit_idx="{unit}" ivs_1="EN02" img_merge_idx="1"/>'
+            front.write_text(f'<Root barcode=" {strip.lower()} "><Unit>{front_points}</Unit></Root>')
+            back = local / f'S{folder}_BC_IVS.xml'
+            back.write_text(f'<Root><Unit><U{unit + 1}>{back_points}</U{unit + 1}></Unit></Root>')
             os.utime(front, (1000000000, 1000000000))
             os.utime(back, (1050000000, 1050000000))
             for suffix, color in zip(('_Sub2', '', '_Sub1'), ('red', 'green', 'blue')):
                 image = QImage(64, 64, QImage.Format_RGB32)
                 image.fill(QColor(color))
-                self.assertTrue(image.save(str(photos / f'p0{suffix}.bmp')))
+                self.assertTrue(image.save(str(photos / f'p1{suffix}.bmp')))
             expected[strip] = (str(unit), f'{trial}/{folder}/{back.name}')
         (root / 'bundle.ini').write_text('ViaMCName=AFVI2\nIndex=269,270\n')
         baseline = {'scope': {'enabled': True, 'date': '2002-01-01'}, 'high': ['EN02'],
-                    'image_assignments': {'RX-0109': [[4, 3, 'EN02']], 'RX-0502': [[16, 1, 'EN02']]},
+                    'image_assignments': {'RX-0109': [[8, 1, 'EN02']], 'RX-0502': [[16, 1, 'EN02']]},
                     'evidence': {strip: {'width': 16} for strip in expected}}
         ssh = SimpleNamespace(close=lambda: None)
         payloads, failures = [], []
@@ -226,12 +231,12 @@ class NasPerformanceTests(unittest.TestCase):
             self.assertEqual({rec['strip_id']: (rec['unit_idx'], rec['source_xml'])
                               for rec in scan_results['records'] if rec['face'] == 'BC'}, expected)
 
-            detail = StripDefectSearchThread('M', 'RX-', 'RX-0109')
+            detail = StripDefectSearchThread('M', 'RX-', 'RX-0502')
             detail.finished.connect(payloads.append)
             detail.failed.connect(failures.append)
             detail.run()
             self.assertEqual(failures, [])
-            self.assertEqual({rec['strip_id'] for rec in payloads[-1]['nas_defects']}, {'RX-0109'})
+            self.assertEqual({rec['strip_id'] for rec in payloads[-1]['nas_defects']}, {'RX-0502'})
             self.assertIn('BC', {rec['face'] for rec in payloads[-1]['nas_defects']})
 
             queue_sftp = self.session()
@@ -258,6 +263,9 @@ class NasPerformanceTests(unittest.TestCase):
                                       for row in worker.source_rows}, expected)
                     self.assertTrue(all(row['face'] == 'BC' and '/BC/' in row['light_0_path']
                                         for row in worker.source_rows))
+                    self.assertEqual({row['light_0_path'] for row in worker.source_rows},
+                                     {f'{trial}/0269/Unit/U7/BC/p1_Sub2.bmp',
+                                      f'{trial}/0270/Unit/U15/BC/p1_Sub2.bmp'})
                     self.assertEqual(len(list((self.root / mode).rglob('*.png'))), 2)
 
     def test_bc_barcode_fallback_checks_same_folder_and_preserves_explicit_identity(self):

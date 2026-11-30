@@ -14,8 +14,8 @@ from core.models import DefectRecord, TrialContext
 from core.cancellation import check_cancelled
 from core.yield_rates import single_defect_rate
 from core.nas import (
-    decode_xml, face_from_def_side, find_fc_file, normalize_remote_path, read_barcode_from_xml,
-    read_xml_root, resolve_three_images,
+    decode_xml, face_from_def_side, find_fc_file, ivs_filename_face, normalize_remote_path,
+    read_barcode_from_xml, read_xml_root, resolve_three_images,
 )
 
 
@@ -44,27 +44,37 @@ def valid_barcode(value: str | None) -> str | None:
     return value if value and value != "UNKNOWN" else None
 
 
-def read_inspection_barcode(sftp, path, metadata=None):
+def read_inspection_barcode(sftp, path, metadata=None, *, allow_full_read=False):
     try:
         if getattr(sftp, '_dmt_scan_session', False) is True:
-            return valid_barcode(sftp.read_barcode_prefix(path, metadata))
+            barcode = valid_barcode(sftp.read_barcode_prefix(path, metadata))
+            if barcode or not allow_full_read:
+                return barcode
         return valid_barcode(read_barcode_from_xml(path, sftp))
     except (FileNotFoundError, PermissionError):
         return None
 
 
-def paired_strip_barcode(sftp, strip_path, strip_folder, known=None):
+def paired_strip_barcode(sftp, strip_path, strip_folder, source_xml, known=None):
     """Use the FC barcode from this Strip folder for inspection XML without one."""
+    known = known or {}
+    files = find_ivs_files(strip_path, sftp)
+    if ivs_filename_face(source_xml) == "BC":
+        expected = source_xml.lower().removesuffix("bc_ivs.xml") + "fc_ivs.xml"
+        front = next((path for path in files if path.lower() == expected), None)
+        if front:
+            barcode = known.get(front) or read_inspection_barcode(sftp, front, allow_full_read=True)
+            if barcode:
+                return barcode
     fc = find_fc_file(strip_path, strip_folder, sftp)
     if fc:
-        barcode = read_inspection_barcode(sftp, fc) or valid_barcode(read_barcode_from_xml(fc, sftp))
+        barcode = read_inspection_barcode(sftp, fc, allow_full_read=True)
         if barcode:
             return barcode
 
     # Some layouts include the front barcode in an IVS XML rather than an FC metadata file.
-    known = known or {}
     barcodes = set(known.values())
-    barcodes.update(read_inspection_barcode(sftp, path) for path in find_ivs_files(strip_path, sftp)
+    barcodes.update(read_inspection_barcode(sftp, path) for path in files
                     if path not in known)
     barcodes.discard(None)
     return next(iter(barcodes)) if len(barcodes) == 1 else None
@@ -95,9 +105,11 @@ def parse_ivs_xml(
     barcode = next((value for elem in root.iter()
                     if (value := valid_barcode(elem.attrib.get("barcode")))), None)
     barcode = barcode or valid_barcode(barcode_hint)
+    file_face = ivs_filename_face(xml_path) or "FC"
 
     def resolve_barcode():
-        return paired_strip_barcode(sftp, f"{ctx.path}/{strip_folder}", strip_folder, {xml_path: None}) or "UNKNOWN"
+        return paired_strip_barcode(sftp, f"{ctx.path}/{strip_folder}", strip_folder,
+                                    xml_path, {xml_path: None}) or "UNKNOWN"
 
     if on_strip is not None:
         from core.ivs_population import xml_grid_units
@@ -120,7 +132,8 @@ def parse_ivs_xml(
             barcode = barcode or resolve_barcode()
             unit_idx = p_elem.attrib.get("unit_idx", "0").strip()
             container = "Dummy" if parent_tag.lower() == "dummy" or unit_idx == "-1" else "Unit"
-            face = face_from_def_side(p_elem.attrib.get("def_side", "F"))
+            def_side = p_elem.attrib.get("def_side", "")
+            face = face_from_def_side(def_side.strip() or file_face)
             img_merge_idx = p_elem.attrib.get("img_merge_idx", "0").strip() or "0"
             if container == "Dummy":
                 base_img_path = f"{ctx.path}/{strip_folder}/Dummy/{face}/p{img_merge_idx}"
@@ -142,7 +155,7 @@ def parse_ivs_xml(
                     ivs_1=ivs_1,
                     code_main=p_elem.attrib.get("code_main", ""),
                     code_sub=p_elem.attrib.get("code_sub", ""),
-                    def_side=p_elem.attrib.get("def_side", ""),
+                    def_side=def_side,
                     strip_pt_x=parse_float(p_elem.attrib.get("strip_pt_x")),
                     strip_pt_y=parse_float(p_elem.attrib.get("strip_pt_y")),
                     img_pt_x=parse_float(p_elem.attrib.get("img_pt_x")),
