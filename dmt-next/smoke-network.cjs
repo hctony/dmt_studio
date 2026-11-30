@@ -120,13 +120,32 @@ app.whenReady().then(async()=>{try{
   await delay(50);
  }
  assert(csvSave);
- await rpc(0,'dialog.reply',{id:csvSave.id,value:'OT14_audit.csv'});
+ const csvDialogSelector=`[data-remote-dialog="${csvSave.id}"]`;
+ let csvSaveClicked=false;
+ for(let n=0;n<100&&!csvSaveClicked;n++){
+  csvSaveClicked=await browser.webContents.executeJavaScript(`(()=>{
+   const dialog=document.querySelector(${JSON.stringify(csvDialogSelector)});
+   if(!dialog)return false;
+   dialog.querySelector('input').value='OT14_audit.csv';
+   dialog.querySelector('.column button').click();
+   return true;
+  })()`);
+  if(!csvSaveClicked)await delay(50);
+ }
+ assert(csvSaveClicked,'Remote CSV save dialog did not render');
+ let csvConfirmed=false;
  for(let n=0;n<100;n++){
-  const saved=(await api(0,'/api/events')).events.find(e=>e.event==='dialog'&&e.dialog.kind==='message'&&e.dialog.id>csvSave.id)?.dialog;
-  if(saved){await rpc(0,'dialog.reply',{id:saved.id,value:1024});break;}
+  csvConfirmed=await browser.webContents.executeJavaScript(`(()=>{
+   if(dialogRequest?.kind!=='message'||dialogRequest.id<=${JSON.stringify(csvSave.id)})return false;
+   document.querySelector('#modals .modal-actions button').click();
+   return true;
+  })()`);
+  if(csvConfirmed)break;
   await delay(50);
  }
+ assert(csvConfirmed,'Remote CSV save confirmation did not render');
  await csvExport;
+ assert(await browser.webContents.executeJavaScript(`!document.querySelector(${JSON.stringify(csvDialogSelector)})`));
  for(let n=0;n<100;n++){
   if(await browser.webContents.executeJavaScript("Array.from(document.querySelectorAll('details button')).some(b=>b.textContent==='直接檢視 CSV')"))break;
   await delay(80);
@@ -168,13 +187,37 @@ app.whenReady().then(async()=>{try{
   }
   throw new Error('Coordinate comparison did not display '+line);
  }
+ async function compareStep(selector,key){
+  for(let attempt=0;attempt<100;attempt++){
+   const pressed=await compareBrowser(`(()=>{
+    if(dialogRequest)return false;
+    const overlay=[...document.querySelectorAll('.overlay')].at(-1);
+    const button=overlay?.querySelector('.its-coordinate-compare '+${JSON.stringify(selector)});
+    if(!button||button.disabled)return false;
+    const key=${JSON.stringify(key)};
+    if(key)document.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
+    else button.click();
+    return true;
+   })()`);
+   if(pressed)return;
+   await delay(40);
+  }
+  const details=await compareBrowser(`JSON.stringify({
+   dialogRequest:dialogRequest?.id??null,
+   overlays:[...document.querySelectorAll('.overlay')].map(overlay=>({
+    title:overlay.querySelector('h2')?.textContent, remoteDialog:overlay.dataset.remoteDialog
+   })),
+   nextDisabled:document.querySelector('.its-compare-next')?.disabled
+  })`);
+  throw new Error('Coordinate comparison control was not ready '+selector+' '+details);
+ }
  await compareVisible('TEST-,TEST-01,1,1,T,SM03');
  await compareVisible('僅存在於 SKI 的座標');
- await compareBrowser("document.dispatchEvent(new KeyboardEvent('keydown',{key:'d',bubbles:true}))");
+ await compareStep('.its-compare-next','d');
  await compareVisible('TEST-,TEST-02,3,1,T,OT07');
- await compareBrowser("document.dispatchEvent(new KeyboardEvent('keydown',{key:'A',bubbles:true}))");
+ await compareStep('.its-compare-previous','A');
  await compareVisible('TEST-,TEST-01,1,1,T,SM03');
- await compareBrowser("document.querySelector('.its-compare-next').click()");
+ await compareStep('.its-compare-next','');
  await compareVisible('TEST-,TEST-02,3,1,T,OT07');
  const disabledNext=await compareBrowser("document.querySelector('.its-compare-next[disabled]')?.dataset.control");
  assert(disabledNext);
