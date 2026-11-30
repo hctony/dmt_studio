@@ -13,7 +13,10 @@ import paramiko
 from core.models import DefectRecord, TrialContext
 from core.cancellation import check_cancelled
 from core.yield_rates import single_defect_rate
-from core.nas import decode_xml, read_xml_root, face_from_def_side, resolve_three_images, normalize_remote_path
+from core.nas import (
+    decode_xml, face_from_def_side, find_fc_file, normalize_remote_path, read_barcode_from_xml,
+    read_xml_root, resolve_three_images,
+)
 
 
 def parse_float(value: str | None) -> float:
@@ -36,6 +39,37 @@ def find_ivs_files(strip_path: str, sftp: paramiko.SFTPClient) -> list[str]:
     ]
 
 
+def valid_barcode(value: str | None) -> str | None:
+    value = (value or "").strip().upper()
+    return value if value and value != "UNKNOWN" else None
+
+
+def read_inspection_barcode(sftp, path, metadata=None):
+    try:
+        if getattr(sftp, '_dmt_scan_session', False) is True:
+            return valid_barcode(sftp.read_barcode_prefix(path, metadata))
+        return valid_barcode(read_barcode_from_xml(path, sftp))
+    except (FileNotFoundError, PermissionError):
+        return None
+
+
+def paired_strip_barcode(sftp, strip_path, strip_folder, known=None):
+    """Use the FC barcode from this Strip folder for inspection XML without one."""
+    fc = find_fc_file(strip_path, strip_folder, sftp)
+    if fc:
+        barcode = read_inspection_barcode(sftp, fc) or valid_barcode(read_barcode_from_xml(fc, sftp))
+        if barcode:
+            return barcode
+
+    # Some layouts include the front barcode in an IVS XML rather than an FC metadata file.
+    known = known or {}
+    barcodes = set(known.values())
+    barcodes.update(read_inspection_barcode(sftp, path) for path in find_ivs_files(strip_path, sftp)
+                    if path not in known)
+    barcodes.discard(None)
+    return next(iter(barcodes)) if len(barcodes) == 1 else None
+
+
 def parse_ivs_xml(
     xml_path: str,
     sftp: paramiko.SFTPClient,
@@ -46,6 +80,7 @@ def parse_ivs_xml(
     on_strip=None,
     *,
     allowed_codes: set[str] | None = None,
+    barcode_hint: str | None = None,
 ) -> list[DefectRecord]:
     check_cancelled(should_stop)
     records: list[DefectRecord] = []
@@ -57,15 +92,16 @@ def parse_ivs_xml(
             progress(f"XML 파싱 실패: {xml_path} ({exc})")
         return records
 
-    barcode = "UNKNOWN"
-    for elem in root.iter():
-        value = elem.attrib.get("barcode")
-        if value and value.strip():
-            barcode = value.strip().upper()
-            break
+    barcode = next((value for elem in root.iter()
+                    if (value := valid_barcode(elem.attrib.get("barcode")))), None)
+    barcode = barcode or valid_barcode(barcode_hint)
+
+    def resolve_barcode():
+        return paired_strip_barcode(sftp, f"{ctx.path}/{strip_folder}", strip_folder, {xml_path: None}) or "UNKNOWN"
 
     if on_strip is not None:
         from core.ivs_population import xml_grid_units
+        barcode = barcode or resolve_barcode()
         on_strip(barcode, xml_grid_units(root))
 
     for parent in root.iter():
@@ -81,6 +117,7 @@ def parse_ivs_xml(
             if allowed_codes is not None and ivs_1.upper() not in allowed_codes:
                 continue
 
+            barcode = barcode or resolve_barcode()
             unit_idx = p_elem.attrib.get("unit_idx", "0").strip()
             container = "Dummy" if parent_tag.lower() == "dummy" or unit_idx == "-1" else "Unit"
             face = face_from_def_side(p_elem.attrib.get("def_side", "F"))

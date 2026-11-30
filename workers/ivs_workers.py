@@ -278,8 +278,9 @@ class StripDefectSearchThread(QThread):
                     self.progress.emit(f"매칭: {ctx.machine}/{ctx.trial}/{strip_folder}")
                     strip_path = f"{ctx.path}/{strip_folder}"
                     for xml_path in find_ivs_files(strip_path, sftp):
-                        for record in parse_ivs_xml(xml_path, sftp, ctx, strip_folder):
-                            records.append(asdict(record))
+                        for record in parse_ivs_xml(xml_path, sftp, ctx, strip_folder, barcode_hint=self.strip_id):
+                            if record.strip_id == self.strip_id:
+                                records.append(asdict(record))
             self.finished.emit(
                 {
                     "strip_id": self.strip_id,
@@ -571,7 +572,7 @@ class FollowupImageDownloadThread(QThread):
     def progress(self, detail):
         self.dmt_progress = {**self.dmt_progress, 'detail': detail}
 
-    def parse_image_xml(self, path, sftp, context, folder, *, should_stop, allowed_codes):
+    def parse_image_xml(self, path, sftp, context, folder, *, should_stop, allowed_codes, barcode_hint=None):
         self.xml_checked.add(path)
         self.xml_failed.discard(path)
 
@@ -579,7 +580,8 @@ class FollowupImageDownloadThread(QThread):
             self.xml_failed.add(path)
             self.progress(message)
 
-        return parse_ivs_xml(path, sftp, context, folder, record_error, should_stop, allowed_codes=allowed_codes)
+        return parse_ivs_xml(path, sftp, context, folder, record_error, should_stop,
+                             allowed_codes=allowed_codes, barcode_hint=barcode_hint)
 
     def cached_records(self):
         if not self.job or not self.job.get('xml') or self.raw_code:

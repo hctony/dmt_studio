@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from core import nas
 from core.cancellation import check_cancelled
 from core.image_catalog import ImageCatalog
-from core.ivs import find_ivs_files, parse_ivs_xml
+from core.ivs import find_ivs_files, paired_strip_barcode, parse_ivs_xml, read_inspection_barcode
 from core.ivs_latest import epoch_key, select_latest
 from core.models import TrialContext
 from core.nas import (
@@ -15,13 +15,6 @@ from core.nas import (
 from core.rework_scope import cutoff
 from core.utils import lot_from_strip_id
 from core.xml_followup import image_records, source_image_code
-
-
-def _barcode(sftp, path, metadata=None):
-    try:
-        return sftp.read_barcode_prefix(path, metadata)
-    except FileNotFoundError:
-        return None
 
 
 def _file_metadata(sftp, paths, after):
@@ -40,19 +33,16 @@ def _file_metadata(sftp, paths, after):
 def _folder_barcodes(sftp, context, folder, files):
     by_barcode = defaultdict(list)
     unknown = []
-    for path, metadata in files.items():
-        barcode = _barcode(sftp, path, metadata)
+    known = {path: read_inspection_barcode(sftp, path, metadata) for path, metadata in files.items()}
+    for path, barcode in known.items():
         if barcode:
             by_barcode[barcode].append(path)
         else:
             unknown.append(path)
     if unknown:
-        fc = find_fc_file(f'{context.path}/{folder}', folder, sftp)
-        barcode = _barcode(sftp, fc) if fc and fc not in unknown else None
+        barcode = paired_strip_barcode(sftp, f'{context.path}/{folder}', folder, known)
         if barcode:
             by_barcode[barcode].extend(unknown)
-        elif len(by_barcode) == 1:
-            next(iter(by_barcode.values())).extend(unknown)
         else:
             return by_barcode, True
     return by_barcode, False
@@ -96,11 +86,11 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
             barcodes, _unidentified = _folder_barcodes(sftp, context, folder, files)
             matching = {strip: baseline['image_assignments'][strip] for strip in barcodes
                         if codes_by_strip.get(strip, set()) & remaining_codes}
-            paths = sorted({path for strip in matching for path in barcodes[strip]},
-                           key=lambda path: (files[path].st_mtime or 0, path), reverse=True)
+            paths = {path: strip for strip in matching for path in barcodes[strip]}
             sample = {**baseline, 'image_assignments': matching}
-            for path in paths:
-                records = parse_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes=remaining_codes)
+            for path in sorted(paths, key=lambda path: (files[path].st_mtime or 0, path), reverse=True):
+                records = parse_xml(path, sftp, context, folder, should_stop=should_stop,
+                                    allowed_codes=remaining_codes, barcode_hint=paths[path])
                 for record in image_records(sample, records, require_source_code=True):
                     if record.ivs_1.upper() in remaining_codes:
                         yield record
@@ -204,12 +194,12 @@ def lookup_images(sftp, model, lot, baseline, should_stop, progress):
     _, selection = select_latest([], events)
     selected = selection['selected']
     # A file can contain split views for more than one target. Parse it just once.
-    files = {(context.path, folder, path): context
+    files = {(context.path, folder, path): (context, strip)
              for strip, head in selected.items() for context, folder, path in locations[strip, epoch_key(head)]}
     records = []
-    for index, ((_, folder, path), context) in enumerate(sorted(files.items())):
+    for index, ((_, folder, path), (context, strip)) in enumerate(sorted(files.items())):
         progress(index + 1, len(files), f'{lot} · {context.machine}/{context.trial}/{folder}')
-        for record in parse_ivs_xml(path, sftp, context, folder, should_stop=should_stop):
+        for record in parse_ivs_xml(path, sftp, context, folder, should_stop=should_stop, barcode_hint=strip):
             head = selected.get(record.strip_id)
             if head and epoch_key(head) == (record.machine, record.trial, record.strip_folder):
                 records.append(record)

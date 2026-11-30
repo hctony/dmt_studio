@@ -172,6 +172,107 @@ class NasPerformanceTests(unittest.TestCase):
         self.assertEqual(details['scan_metrics']['xml_reads'], 0)
         self.assertEqual(details['scan_metrics']['barcode_reads'], 1)
 
+    def test_barcode_free_bc_uses_paired_fc_in_scan_and_image_lookup(self):
+        import json
+        from PySide6.QtGui import QColor, QImage
+        from PySide6.QtWidgets import QApplication
+        from core.xml_image_lookup import iter_image_samples, lookup_images
+        from workers.ivs_workers import FollowupImageDownloadThread, IvsScanThread, StripDefectSearchThread
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        trial = '/data/AFVI2/M/RX-/4'
+        root = self.root / trial.lstrip('/')
+        expected = {}
+        for folder, strip, unit, back_barcode in (
+                ('0269', 'RX-0109', 35, ''), ('0270', 'RX-0502', 15, ' barcode="UNKNOWN"')):
+            local = root / folder
+            photos = local / f'Unit/U{unit}/BC'
+            photos.mkdir(parents=True)
+            front = local / f'{folder}_fc_ivs.xml'
+            front.write_text(f'<Root barcode=" {strip.lower()} "><Unit>'
+                             f'<P0 unit_idx="{unit}" ivs_1="SM03" def_side="F"/></Unit></Root>')
+            if folder == '0269':
+                (local / f'{folder}_fc.xml').write_text(f'<Root barcode="{strip}"/>', encoding='utf-16')
+            back = local / f'{folder}_bc_ivs.xml'
+            back.write_text(f'<Root{back_barcode}><Unit>'
+                            f'<P7 unit_idx="{unit}" ivs_1="EN02" def_side="B"/></Unit></Root>')
+            os.utime(front, (1000000000, 1000000000))
+            os.utime(back, (1050000000, 1050000000))
+            for suffix, color in zip(('_Sub2', '', '_Sub1'), ('red', 'green', 'blue')):
+                image = QImage(64, 64, QImage.Format_RGB32)
+                image.fill(QColor(color))
+                self.assertTrue(image.save(str(photos / f'p0{suffix}.bmp')))
+            expected[strip] = (str(unit), f'{trial}/{folder}/{back.name}')
+        (root / 'bundle.ini').write_text('ViaMCName=AFVI2\nIndex=269,270\n')
+        baseline = {'scope': {'enabled': True, 'date': '2002-01-01'}, 'high': ['EN02'],
+                    'image_assignments': {'RX-0109': [[4, 3, 'EN02']], 'RX-0502': [[16, 1, 'EN02']]},
+                    'evidence': {strip: {'width': 16} for strip in expected}}
+        ssh = SimpleNamespace(close=lambda: None)
+        payloads, failures = [], []
+        with patch('core.nas.NAS_ROOT', '/data'), patch('core.nas.MACHINES', ['AFVI2']), patch(
+                'workers.ivs_workers.connect', side_effect=lambda **options: (ssh, self.session())):
+            scan = IvsScanThread('M', 'RX-', units_per_strip=64, verification_scope={})
+            scan.finished.connect(payloads.append)
+            scan.failed.connect(failures.append)
+            scan.run()
+            self.assertEqual(failures, [])
+            scan_results, = payloads
+            self.assertEqual(scan_results['population']['strip_ids'], sorted(expected))
+            self.assertTrue(scan_results['strip_history']['complete'])
+            self.assertEqual(len(scan_results['records']), 4)
+            self.assertEqual(scan_results['summary']['total_defect_units_excluding_rework_dummy'], 2)
+            self.assertEqual({rec['strip_id']: (rec['unit_idx'], rec['source_xml'])
+                              for rec in scan_results['records'] if rec['face'] == 'BC'}, expected)
+
+            detail = StripDefectSearchThread('M', 'RX-', 'RX-0109')
+            detail.finished.connect(payloads.append)
+            detail.failed.connect(failures.append)
+            detail.run()
+            self.assertEqual(failures, [])
+            self.assertEqual({rec['strip_id'] for rec in payloads[-1]['nas_defects']}, {'RX-0109'})
+            self.assertIn('BC', {rec['face'] for rec in payloads[-1]['nas_defects']})
+
+            queue_sftp = self.session()
+            found, details = lookup_images(queue_sftp, 'M', 'RX-', baseline, lambda: False, lambda *_: None)
+            self.assertEqual(details['image_counts'], {'EN02': 2})
+            self.assertEqual(details['image_unmatched_strips'], [])
+            self.assertEqual({rec['strip_id']: (rec['unit_idx'], rec['source_xml']) for rec in found}, expected)
+
+            for mode, plan, cached in (
+                    ('report', baseline, False), ('raw', {**baseline, 'raw_image_code': 'EN02'}, False),
+                    ('cached', baseline, True)):
+                with self.subTest(mode=mode):
+                    job = {'model': 'M', 'lot': 'RX-', 'id': 'previous', 'xml': cached}
+                    worker = FollowupImageDownloadThread({}, {'EN02': 2}, self.root / mode, combined=True,
+                                                         job=job, baseline=plan)
+                    worker.failed.connect(failures.append)
+                    with patch('core.xml_followup.read_job', return_value={'xml': json.dumps(scan_results)}), patch(
+                            'core.xml_image_lookup.iter_image_samples', wraps=iter_image_samples) as cold_lookup:
+                        if cached:
+                            cold_lookup.return_value = ()
+                        worker.run()
+                    self.assertEqual(failures, [])
+                    self.assertEqual({row['strip_id']: (row['unit_idx'], row['source_xml'])
+                                      for row in worker.source_rows}, expected)
+                    self.assertTrue(all(row['face'] == 'BC' and '/BC/' in row['light_0_path']
+                                        for row in worker.source_rows))
+                    self.assertEqual(len(list((self.root / mode).rglob('*.png'))), 2)
+
+    def test_bc_barcode_fallback_checks_same_folder_and_preserves_explicit_identity(self):
+        for folder, barcode in (('1', 'RX-02'), ('2', '')):
+            local = self.root / 'trial' / folder
+            local.mkdir(exist_ok=True)
+            (local / 'back_ivs.xml').write_text(f'<Root barcode="{barcode}"><Unit>'
+                                               '<P0 unit_idx="1" ivs_1="EN02" def_side="B"/></Unit></Root>')
+        (self.root / 'trial/1/1_fc.xml').write_text('<Root barcode="RX-01"/>')
+        session = self.session()
+        session._dmt_lazy_images = True
+        explicit, = parse_ivs_xml('/trial/1/back_ivs.xml', session, self.ctx, '1', barcode_hint='RX-01')
+        unknown, = parse_ivs_xml('/trial/2/back_ivs.xml', session, self.ctx, '2')
+        self.assertEqual((explicit.strip_id, unknown.strip_id), ('RX-02', 'UNKNOWN'))
+
     def test_top_image_download_saves_one_png_per_complete_set_and_stops_at_quantity(self):
         from PySide6.QtGui import QColor, QImage
         from PySide6.QtWidgets import QApplication
