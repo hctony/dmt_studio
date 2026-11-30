@@ -185,15 +185,10 @@ class XmlHistoryTab(QWidget):
             self.range_dialog.show()
             return
         codes = xml_followup.image_codes(baseline)
-        mapped = {row[2] for rows in baseline.get('image_assignments', {}).values() for row in rows}
-        reported = json.loads(entry['details']).get('image_counts', {}) if entry['xml'] else {}
-        available = (mapped | {code for code, count in reported.items() if count}) & set(codes)
-        if baseline.get('raw_image_code') in codes:
-            available.add(baseline['raw_image_code'])
-        if not available:
+        if not codes:
             QMessageBox.information(self, title, _('선택한 유형에 다운로드할 불량 코드가 없습니다.'))
             return
-        self.range_dialog = FollowupImageRequestDialog(title, codes, available, combined=combined, parent=self)
+        self.range_dialog = FollowupImageRequestDialog(title, codes, combined=combined, parent=self)
         self.range_dialog.submitted.connect(
             lambda quantities: self.start_download(entry, baseline, quantities, combined, title=title))
         self.range_dialog.show()
@@ -252,14 +247,26 @@ class XmlHistoryTab(QWidget):
                 line += (f" · {_('원본 코드 일치 후보')} {self.worker.checked[code]}"
                          f" · {_('조명 부족 또는 읽기 실패')} {self.worker.unavailable[code]}")
             lines.append(line)
+            bc = (f"{code} · {_('BC 후보 세트')} {self.worker.bc_checked.get(code, 0):,}"
+                  f" · {_('BC 저장 세트')} {self.worker.bc_saved.get(code, 0):,}")
+            if not self.worker.raw_code:
+                bc += f" · {_('성적서 좌표 일치 저장 세트')} {self.worker.report_matched.get(code, 0):,}"
+            lines.append(bc)
             if count < requested and (processes := self.worker.process_counts.get(code)):
                 breakdown = ' · '.join(f'{process} {units:,}' for process, units in processes.items())
                 lines.append(f"{code} · {_('성적서 공정별 불량 Unit')} · {breakdown}")
-        if saved != self.worker.quantities:
-            lines.append(_('선택한 LOT의 원본 검사 XML을 조회했습니다.') if self.worker.raw_code else
-                         _('성적서 좌표와 원본 XML 코드가 모두 일치하는 후보를 조회했습니다.'))
-            lines.append(f"{_('조회한 XML')} {len(self.worker.xml_checked):,} · "
-                         f"{_('XML 읽기 또는 파싱 실패')} {len(self.worker.xml_failed):,}")
+        lines.append(f"{_('조회한 XML')} {len(self.worker.xml_checked):,} · "
+                     f"{_('BC XML 발견')} {len(self.worker.bc_xml_found):,} · "
+                     f"{_('BC XML 조회')} {len(self.worker.bc_xml_checked):,} · "
+                     f"{_('XML 읽기 또는 파싱 실패')} {len(self.worker.xml_failed):,}")
+        excluded = self.worker.bc_xml_found - self.worker.bc_xml_eligible
+        if excluded:
+            lines.append(f"{_('조회 범위에서 제외된 BC XML')} {len(excluded):,}")
+        if self.worker.bc_missing_barcode:
+            lines.append(f"{_('BC 바코드 미확인')} {len(self.worker.bc_missing_barcode):,}")
+        scope = self.worker.baseline.get('scope', {})
+        if scope.get('enabled') and scope.get('date'):
+            lines.append(f"{_('XML 재작업 기준일')} {scope['date']}")
         self.show_source_status(lines)
 
     def show_download_error(self, message):

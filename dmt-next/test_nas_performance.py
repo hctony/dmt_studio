@@ -447,7 +447,7 @@ class NasPerformanceTests(unittest.TestCase):
         self.assertEqual([result.pixelColor(x, 65) for x in (50, 114, 178)],
                          [QColor(color) for color in ('red', 'green', 'blue')])
 
-    def test_report_image_download_revalidates_old_cached_codes_and_cold_matches(self):
+    def test_report_download_includes_original_bc_code_outside_the_report_coordinates(self):
         import json
         from PySide6.QtGui import QColor, QImage
         from PySide6.QtWidgets import QApplication
@@ -461,14 +461,17 @@ class NasPerformanceTests(unittest.TestCase):
         folder = self.root / trial.lstrip('/') / '1'
         folder.mkdir(parents=True)
         (folder.parent / 'bundle.ini').write_text('ViaMCName=AFVI1\nIndex=1\n')
-        source = f'{trial}/1/sample_ivs.xml'
-        (folder / 'sample_ivs.xml').write_text('<Root barcode="RX-01"><Unit>'
-            '<P0 unit_idx="0" ivs_1="CP08"/><P1 unit_idx="1" ivs_1="EN02"/><P2 unit_idx="2" ivs_1="EN02"/>'
-            '<P3 unit_idx="3" ivs_1="EN02"/>'
-            '</Unit></Root>')
+        front = f'{trial}/1/S0001_FC_IVS.xml'
+        back = f'{trial}/1/S0001_BC_IVS.xml'
+        (folder / 'S0001_FC_IVS.xml').write_text('<Root barcode="RX-01"><Unit>'
+            '<P0 unit_idx="0" ivs_1="CP08"/><P1 unit_idx="1" ivs_1="EN02"/></Unit></Root>')
+        (folder / 'S0001_BC_IVS.xml').write_text('<Root><Unit>'
+            '<P2 unit_idx="2" ivs_1="EN02" def_side="B"/><P3 unit_idx="3" ivs_1="EN02" def_side="B"/></Unit></Root>')
         old_candidates = []
         for unit in range(4):
-            pictures = folder / f'Unit/U{unit}/FC'
+            face = 'BC' if unit >= 2 else 'FC'
+            source = back if face == 'BC' else front
+            pictures = folder / f'Unit/U{unit}/{face}'
             pictures.mkdir(parents=True)
             filenames = ['p0_Sub2.bmp', 'p0.bmp', 'p0_Sub1.bmp']
             for name in filenames[:2] if unit == 2 else filenames:
@@ -476,9 +479,9 @@ class NasPerformanceTests(unittest.TestCase):
                 image.fill(QColor('red'))
                 self.assertTrue(image.save(str(pictures / name)))
             old_candidates.append(DefectRecord(
-                'RX-01', 'AFVI1', 'M', 'RX-', '9', '1', 'Unit', 'FC', str(unit), '0',
-                'EN02', '', '', 'F', 0, 0, 0, 0, source,
-                [f'{trial}/1/Unit/U{unit}/FC/{name}' for name in filenames]))
+                'RX-01', 'AFVI1', 'M', 'RX-', '9', '1', 'Unit', face, str(unit), '0',
+                'EN02', '', '', face[0], 0, 0, 0, 0, source,
+                [f'{trial}/1/Unit/U{unit}/{face}/{name}' for name in filenames]))
         payload = json.dumps({'schema': 'dmt-studio-ivs-v1', 'records': [asdict(record) for record in old_candidates]})
         baseline = {'kind': xml_followup.TOP_IMAGE_JOB, 'scope': {}, 'evidence': {'RX-01': {'width': 4}},
                     'image_assignments': {'RX-01': [[1, 1, 'EN02'], [2, 1, 'EN02'], [3, 1, 'EN02']]}}
@@ -494,15 +497,20 @@ class NasPerformanceTests(unittest.TestCase):
                 session.raw, 'open', wraps=session.raw.open) as opened:
             worker.run()
         self.assertEqual(errors, [])
-        self.assertEqual(saved, [{'EN02': 1}])
-        self.assertEqual(worker.checked, {'EN02': 2})
+        self.assertEqual(saved, [{'EN02': 2}])
+        self.assertEqual(worker.checked, {'EN02': 3})
         self.assertEqual(worker.unavailable, {'EN02': 1})
+        self.assertEqual(worker.bc_xml_checked, {back})
+        self.assertEqual(worker.bc_checked, {'EN02': 2})
+        self.assertEqual(worker.bc_saved, {'EN02': 1})
+        self.assertEqual(worker.report_matched, {'EN02': 1})
         photo_paths = [call.args[0] for call in opened.call_args_list if call.args[0].endswith('.bmp')]
-        self.assertEqual(len(photo_paths), 3)
-        self.assertTrue(all('/U1/' in path for path in photo_paths))
+        self.assertEqual(len(photo_paths), 6)
+        self.assertTrue(all('/U1/FC/' in path or '/U3/BC/' in path for path in photo_paths))
         outputs = list((self.root / 'export' / 'EN02').glob('*.png'))
-        self.assertEqual(len(outputs), 1)
-        self.assertIn('_U1_', outputs[0].name)
+        self.assertEqual(len(outputs), 2)
+        self.assertEqual([(row['source_xml'], row['unit_idx'], row['report_coordinate_match'])
+                          for row in worker.source_rows], [(front, '1', 'yes'), (back, '3', 'no')])
 
         manual = FollowupImageDownloadThread({}, {'EN02': 2}, self.root / 'manual', combined=True,
                                              job={'model': 'M', 'lot': 'RX-'},
@@ -511,6 +519,25 @@ class NasPerformanceTests(unittest.TestCase):
                 'workers.ivs_workers.connect', return_value=(SimpleNamespace(close=lambda: None), self.session())):
             manual.run()
         self.assertEqual(sorted(row['unit_idx'] for row in manual.source_rows), ['1', '3'])
+
+    def test_image_lookup_accepts_only_verified_bc_pairs_outside_the_bundle(self):
+        from core.xml_image_lookup import iter_image_samples
+
+        trial = self.root / 'data/AFVI2/M/RX-/4'
+        for folder, front, back in (
+                ('0269', 'RX-0509', ''), ('0270', 'RX-0510', 'RX-0511'), ('0271', '', 'RX-0512'),
+                ('0272', 'OTHER-0509', '')):
+            local = trial / folder
+            local.mkdir(parents=True)
+            if front:
+                (local / f'S{folder}_FC_IVS.xml').write_text(f'<Root barcode="{front}"/>')
+            (local / f'S{folder}_BC_IVS.xml').write_text(
+                f'<Root barcode="{back}"><U16><P1 unit_idx="15" ivs_1="EN02" def_side="B"/></U16></Root>')
+        with patch('core.nas.NAS_ROOT', '/data'), patch('core.nas.MACHINES', ['AFVI2']):
+            records = list(iter_image_samples(self.session(), 'M', 'RX-', {}, {'EN02'}, lambda: False, lambda _: None))
+        record, = records
+        self.assertEqual((record.strip_id, record.unit_idx, record.face), ('RX-0509', '15', 'BC'))
+        self.assertEqual(record.source_xml, '/data/AFVI2/M/RX-/4/0269/S0269_BC_IVS.xml')
 
 
 class ImageCatalogTests(unittest.TestCase):

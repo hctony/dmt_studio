@@ -55,17 +55,22 @@ def read_inspection_barcode(sftp, path, metadata=None, *, allow_full_read=False)
         return None
 
 
+def paired_front_xml(source_xml, files):
+    if ivs_filename_face(source_xml) == "BC":
+        expected = source_xml.lower().removesuffix("bc_ivs.xml") + "fc_ivs.xml"
+        return next((path for path in files if path.lower() == expected), None)
+    return None
+
+
 def paired_strip_barcode(sftp, strip_path, strip_folder, source_xml, known=None):
     """Use the FC barcode from this Strip folder for inspection XML without one."""
     known = known or {}
     files = find_ivs_files(strip_path, sftp)
-    if ivs_filename_face(source_xml) == "BC":
-        expected = source_xml.lower().removesuffix("bc_ivs.xml") + "fc_ivs.xml"
-        front = next((path for path in files if path.lower() == expected), None)
-        if front:
-            barcode = known.get(front) or read_inspection_barcode(sftp, front, allow_full_read=True)
-            if barcode:
-                return barcode
+    front = paired_front_xml(source_xml, files)
+    if front:
+        barcode = known.get(front) or read_inspection_barcode(sftp, front, allow_full_read=True)
+        if barcode:
+            return barcode
     fc = find_fc_file(strip_path, strip_folder, sftp)
     if fc:
         barcode = read_inspection_barcode(sftp, fc, allow_full_read=True)

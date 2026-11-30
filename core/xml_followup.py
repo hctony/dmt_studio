@@ -47,9 +47,7 @@ def enqueue(model, summary, high_codes, *, report=None):
     if report is not None:
         baseline['code_counts'] = {code: count for code, count in ordered_report_codes(report) if code in high}
         baseline['process_counts'] = image_process_counts(report, high)
-    if baseline['image_assignments']:
-        return store_job(model, summary['lot_id'], baseline, 'pending_images')
-    return None
+    return store_job(model, summary['lot_id'], baseline, 'pending_images')
 
 
 def register_top(model, summary, report):
@@ -62,8 +60,7 @@ def register_top(model, summary, report):
     baseline['process_counts'] = image_process_counts(report, dict(ranking))
     versions = summary['report_trace'].get('file_versions', {})
     baseline['source_revision'] = sha256(json.dumps(versions, sort_keys=True).encode('utf-8')).hexdigest()
-    state = 'pending_images' if baseline['image_assignments'] else 'images_missing'
-    return store_job(model, summary['lot_id'], baseline, state)
+    return store_job(model, summary['lot_id'], baseline, 'pending_images')
 
 
 def source_image_code(value):
@@ -116,7 +113,7 @@ def image_history_status(status, baseline, details, has_xml):
     counts = details.get('image_counts', {})
     if has_xml and any(counts.get(code, 0) for code in codes):
         return status
-    if image_target_strips(baseline, codes) or baseline.get('raw_image_code') == EN00:
+    if codes:
         return 'pending_images'
     return 'images_skipped' if kind == IMAGE_JOB else 'images_missing'
 

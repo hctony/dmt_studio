@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from core import nas
 from core.cancellation import check_cancelled
 from core.image_catalog import ImageCatalog
-from core.ivs import find_ivs_files, paired_strip_barcode, parse_ivs_xml, read_inspection_barcode
+from core.ivs import find_ivs_files, paired_front_xml, paired_strip_barcode, parse_ivs_xml, read_inspection_barcode
 from core.ivs_latest import epoch_key, select_latest
 from core.models import TrialContext
 from core.nas import (
@@ -44,14 +44,11 @@ def _folder_barcodes(sftp, context, folder, files):
     return by_barcode, unidentified
 
 
-def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop, progress, *, parse_xml=parse_ivs_xml):
-    """Yield candidates as each folder is visited so the caller can stop at its quota."""
-    codes_by_strip = {strip: {code for _, _, code in rows}
-                      for strip, rows in baseline.get('image_assignments', {}).items()}
+def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop, progress, *,
+                       parse_xml=parse_ivs_xml, observe_xml=None):
+    """Read original defect codes until the download quota is reached."""
     raw_code = source_image_code(baseline.get('raw_image_code'))
-    if raw_code and raw_code not in remaining_codes:
-        return
-    if not raw_code and not any(codes & remaining_codes for codes in codes_by_strip.values()):
+    if not remaining_codes or (raw_code and raw_code not in remaining_codes):
         return
     if any(not value or value in {'.', '..'} or '/' in value or '\\' in value for value in (model, lot)):
         raise ValueError('Invalid model or LOT')
@@ -61,34 +58,33 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
     lot_key = lot.strip().upper().rstrip('-')
     for context in iter_lot_trials(model, lot, sftp, should_stop, newest_first=True):
         valid = load_valid_bundle_indexes(context.path, sftp)
-        if not valid:
-            continue
         for folder in recent_dirs(sftp, context.path):
             check_cancelled(should_stop)
-            if folder_index(folder) not in valid:
+            index = folder_index(folder)
+            if index is None:
                 continue
             progress(f'{lot} · {context.machine}/{context.trial}/{folder}')
-            root = f'{context.path}/{folder}'
-            files = _file_metadata(sftp, find_ivs_files(root, sftp), after)
-            if not files:
-                continue
-            if raw_code:
-                for path in sorted(files, key=lambda path: (files[path].st_mtime or 0, path), reverse=True):
-                    records = parse_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes={raw_code})
-                    for record in records:
-                        if lot_from_strip_id(record.strip_id).rstrip('-') == lot_key:
-                            yield record
-                continue
-            barcodes, _unidentified = _folder_barcodes(sftp, context, folder, files)
-            matching = {strip: baseline['image_assignments'][strip] for strip in barcodes
-                        if codes_by_strip.get(strip, set()) & remaining_codes}
-            paths = {path: strip for strip in matching for path in barcodes[strip]}
-            sample = {**baseline, 'image_assignments': matching}
-            for path in sorted(paths, key=lambda path: (files[path].st_mtime or 0, path), reverse=True):
+            discovered = find_ivs_files(f'{context.path}/{folder}', sftp)
+            paths = discovered
+            pairs = {}
+            if index not in valid:
+                # A named front file can verify the Strip for a read-only BC image request.
+                pairs = {path: front for path in paths if (front := paired_front_xml(path, paths))}
+                paths = pairs
+            files = _file_metadata(sftp, paths, after)
+            if observe_xml:
+                observe_xml(discovered, files)
+            for path in sorted(files, key=lambda path: (files[path].st_mtime or 0, path), reverse=True):
+                front_barcode = None
+                if path in pairs:
+                    front_barcode = read_inspection_barcode(sftp, pairs[path], allow_full_read=True)
+                    if not front_barcode or lot_from_strip_id(front_barcode).rstrip('-') != lot_key:
+                        continue
                 records = parse_xml(path, sftp, context, folder, should_stop=should_stop,
-                                    allowed_codes=remaining_codes, barcode_hint=paths[path])
-                for record in image_records(sample, records, require_source_code=True):
-                    if record.ivs_1.upper() in remaining_codes:
+                                    allowed_codes=remaining_codes, barcode_hint=front_barcode)
+                for record in records:
+                    if (lot_from_strip_id(record.strip_id).rstrip('-') == lot_key
+                            and (front_barcode is None or record.strip_id == front_barcode)):
                         yield record
 
 

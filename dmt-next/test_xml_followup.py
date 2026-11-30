@@ -116,6 +116,21 @@ class XmlFollowupTests(unittest.TestCase):
             self.assertNotIn('image_assignments', baseline)
             self.assertIsNone(xml_followup.claim())
 
+    def test_report_codes_remain_requestable_without_coordinate_evidence(self):
+        summary = {'lot_id': 'RX-', 'units_per_strip': 64, 'total_units': 64,
+                   'report_trace': {'selected_strip_ids': ['RX-01'], 'groups': []}}
+        report = {'final_defects_by_code_including_bbt': {'EN02': {'count': 4}}}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'DMT_CACHE_DIR': folder + '/cache'}):
+            jobs = (xml_followup.register_top('MODEL', summary, report),
+                    xml_followup.enqueue('MODEL', summary, ['EN02 6.25%'], report=report))
+            for identity in jobs:
+                row = xml_followup.read_job(identity)
+                baseline = json.loads(row['baseline'])
+                self.assertEqual(row['status'], 'pending_images')
+                self.assertEqual(baseline['image_assignments'], {})
+                self.assertEqual(xml_followup.image_codes(baseline), ['EN02'])
+            self.assertIsNone(xml_followup.claim())
+
     def test_top_three_uses_report_counts_and_waits_for_an_explicit_request(self):
         from core.report_trace import SKI_UNKNOWN_ALLOCATED
 

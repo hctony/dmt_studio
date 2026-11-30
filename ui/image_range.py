@@ -45,7 +45,7 @@ class ImageRangeDialog(QDialog):
 class FollowupImageRequestDialog(QDialog):
     submitted = Signal(dict)
 
-    def __init__(self, title, codes, available, *, combined, parent=None):
+    def __init__(self, title, codes, *, combined, parent=None):
         super().__init__(parent)
         self.setProperty('dmt_presentation', 'image-range-dialog')
         self.setWindowTitle(title)
@@ -54,8 +54,7 @@ class FollowupImageRequestDialog(QDialog):
         fields = QWidget()
         form = QFormLayout(fields)
         for code in codes:
-            quantity = QLineEdit('10' if code in available else '0')
-            quantity.setEnabled(code in available)
+            quantity = QLineEdit('10')
             self.quantities[code] = quantity
             form.addRow(code, quantity)
         layout.addWidget(fields)
@@ -81,8 +80,7 @@ class FollowupImageRequestDialog(QDialog):
     def choose(self):
         try:
             sizes = {code: int(field.text().strip()) for code, field in self.quantities.items()}
-            if not any(sizes.values()) or any(size < 0 or (size and not self.quantities[code].isEnabled())
-                                              for code, size in sizes.items()):
+            if not any(sizes.values()) or any(size < 0 for size in sizes.values()):
                 raise ValueError
         except ValueError:
             QMessageBox.warning(self, _('범위 확인'), _('받을 불량 코드에 1 이상의 세트 수를 입력하세요.'))

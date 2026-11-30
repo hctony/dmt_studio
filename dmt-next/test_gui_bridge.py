@@ -274,7 +274,10 @@ class GuiTests(unittest.TestCase):
                                          checked={'EN02': 1}, unavailable={'EN02': 0},
                                          raw_code='', report_counts={'EN02': 413}, report_targets={'EN02': 390},
                                          process_counts={'EN02': {'FVI': 400, 'IVS': 13}},
-                                         xml_checked={'/a.xml', '/b.xml'}, xml_failed={'/b.xml'},
+                                         xml_checked={'/a.xml', '/b.xml'}, xml_failed={'/b.xml'}, baseline={},
+                                         bc_xml_found={'/b.xml','/c.xml'}, bc_xml_eligible={'/b.xml'},
+                                         bc_xml_checked={'/b.xml'}, bc_missing_barcode=set(),
+                                         bc_checked={'EN02': 1}, bc_saved={'EN02': 1}, report_matched={},
                                          source_rows=[{'output_file': 'EN02/U13.png', 'nas_host': 'nas',
                                                        'source_xml': '/data/AFVI2/M/TEST-/4/0269/sample_ivs.xml',
                                                        'ivs_1': 'EN02', 'xml_element': 'P7', 'strip_id': 'TEST-0509',
@@ -286,7 +289,9 @@ class GuiTests(unittest.TestCase):
         self.assertIn('EN02 · 요청 세트 22 · 저장 세트 1 · 성적서 불량 Unit 413', status)
         self.assertIn('성적서 조회 좌표 390 · 원본 코드 일치 후보 1 · 조명 부족 또는 읽기 실패 0', status)
         self.assertIn('성적서 공정별 불량 Unit · FVI 400 · IVS 13', status)
-        self.assertIn('조회한 XML 2 · XML 읽기 또는 파싱 실패 1', status)
+        self.assertIn('BC 후보 세트 1 · BC 저장 세트 1 · 성적서 좌표 일치 저장 세트 0', status)
+        self.assertIn('조회한 XML 2 · BC XML 발견 2 · BC XML 조회 1 · XML 읽기 또는 파싱 실패 1', status)
+        self.assertIn('조회 범위에서 제외된 BC XML 1', status)
         self.assertIn('DMT-image-sources-111.csv', status)
         self.action(history.download_sources, 'click')
         self.assertIn('/data/AFVI2/M/TEST-/4/0269/sample_ivs.xml', history.source_dialog.findChild(W.QTextEdit).toPlainText())

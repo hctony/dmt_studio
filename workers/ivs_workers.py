@@ -21,7 +21,7 @@ from PySide6.QtCore import Qt
 from config import NAS_HOST
 from core.models import DefectRecord
 from core.nas import (
-    connect, iter_dirs, folder_index,
+    connect, iter_dirs, folder_index, ivs_filename_face,
     load_valid_bundle_indexes,
     list_lot_trials, parse_trial_context, find_fc_file, read_barcode_from_xml,
 )
@@ -30,7 +30,7 @@ from core.image_catalog import ImageCatalog, image_key
 from core.report_codes import followup_code
 from core.utils import sanitize_filename
 from core.cancellation import OperationCancelled, check_cancelled
-from core.xml_followup import image_report_counts, source_image_code
+from core.xml_followup import image_records, image_report_counts, source_image_code
 
 
 class IvsScanThread(QThread):
@@ -429,6 +429,13 @@ class FollowupImageDownloadThread(QThread):
         self.unavailable = dict.fromkeys(self.quantities, 0)
         self.xml_checked = set()
         self.xml_failed = set()
+        self.bc_xml_found = set()
+        self.bc_xml_eligible = set()
+        self.bc_xml_checked = set()
+        self.bc_missing_barcode = set()
+        self.bc_checked = Counter()
+        self.bc_saved = Counter()
+        self.report_matched = Counter()
         self.report_counts = image_report_counts(self.baseline)
         self.process_counts = self.baseline.get('process_counts', {})
         self.report_targets = Counter(code for rows in self.baseline.get('image_assignments', {}).values()
@@ -509,7 +516,16 @@ class FollowupImageDownloadThread(QThread):
         painter.end()
         return combined
 
-    def save_images(self, record, images, code, index):
+    def matches_report(self, record):
+        strip = record.strip_id
+        rows = self.baseline.get('image_assignments', {}).get(strip)
+        evidence = self.baseline.get('evidence', {}).get(strip)
+        if not rows or not evidence or not evidence.get('width'):
+            return False
+        sample = {'image_assignments': {strip: rows}, 'evidence': {strip: evidence}}
+        return bool(image_records(sample, [record], require_source_code=True))
+
+    def save_images(self, record, images, code, index, report_match):
         folder = self.directory / sanitize_filename(code)
         folder.mkdir(parents=True, exist_ok=True)
         name = sanitize_filename(f'{record.lot}_{record.strip_id}_U{record.unit_idx}_{record.face}_'
@@ -521,6 +537,7 @@ class FollowupImageDownloadThread(QThread):
             'unit_idx': record.unit_idx, 'def_side': record.def_side, 'face': record.face,
             'img_merge_idx': record.img_merge_idx, 'machine': record.machine, 'trial': record.trial,
             'strip_folder': record.strip_folder, 'nas_host': NAS_HOST, 'source_xml': record.source_xml,
+            'report_coordinate_match': '' if report_match is None else 'yes' if report_match else 'no',
             'strip_pt_x': record.strip_pt_x, 'strip_pt_y': record.strip_pt_y,
             'img_pt_x': record.img_pt_x, 'img_pt_y': record.img_pt_y,
         }
@@ -572,6 +589,13 @@ class FollowupImageDownloadThread(QThread):
     def progress(self, detail):
         self.dmt_progress = {**self.dmt_progress, 'detail': detail}
 
+    def observe_xml(self, discovered, eligible):
+        for path in discovered:
+            if ivs_filename_face(path) == 'BC':
+                self.bc_xml_found.add(path)
+                if path in eligible:
+                    self.bc_xml_eligible.add(path)
+
     def parse_image_xml(self, path, sftp, context, folder, *, should_stop, allowed_codes, barcode_hint=None):
         self.xml_checked.add(path)
         self.xml_failed.discard(path)
@@ -580,8 +604,15 @@ class FollowupImageDownloadThread(QThread):
             self.xml_failed.add(path)
             self.progress(message)
 
-        return parse_ivs_xml(path, sftp, context, folder, record_error, should_stop,
-                             allowed_codes=allowed_codes, barcode_hint=barcode_hint)
+        records = parse_ivs_xml(path, sftp, context, folder, record_error, should_stop,
+                                allowed_codes=allowed_codes, barcode_hint=barcode_hint)
+        if ivs_filename_face(path) == 'BC' or any(record.face == 'BC' for record in records):
+            self.bc_xml_found.add(path)
+            self.bc_xml_eligible.add(path)
+            self.bc_xml_checked.add(path)
+        if any(record.face == 'BC' and record.strip_id == 'UNKNOWN' for record in records):
+            self.bc_missing_barcode.add(path)
+        return records
 
     def cached_records(self):
         if not self.job or not self.job.get('xml') or self.raw_code:
@@ -619,7 +650,7 @@ class FollowupImageDownloadThread(QThread):
                     self.cancel.is_set, self.progress, parse_xml=self.parse_image_xml)
             extra = iter_image_samples(sftp, self.job['model'], self.job['lot'], self.baseline,
                                        remaining, self.cancel.is_set, self.progress,
-                                       parse_xml=self.parse_image_xml) if self.job else ()
+                                       parse_xml=self.parse_image_xml, observe_xml=self.observe_xml) if self.job else ()
             for record in chain(cached, extra):
                 check_cancelled(self.cancel.is_set)
                 code = record.ivs_1.strip().upper()
@@ -632,12 +663,19 @@ class FollowupImageDownloadThread(QThread):
                 self.progress(f'{code} · {record.strip_id} · {record.machine}/{record.trial}')
                 images = self.read_images(sftp, record)
                 self.checked[code] += 1
+                if record.face == 'BC':
+                    self.bc_checked[code] += 1
                 if not images:
                     self.unavailable[code] += 1
                     continue
                 check_cancelled(self.cancel.is_set)
-                self.save_images(record, images, code, saved[code] + 1)
+                report_match = self.matches_report(record) if self.job and not self.raw_code else None
+                self.save_images(record, images, code, saved[code] + 1, report_match)
                 saved[code] += 1
+                if record.face == 'BC':
+                    self.bc_saved[code] += 1
+                if report_match:
+                    self.report_matched[code] += 1
                 self.dmt_progress = {**self.dmt_progress, 'value': sum(saved.values())}
                 if saved[code] == self.quantities[code]:
                     remaining.remove(code)
