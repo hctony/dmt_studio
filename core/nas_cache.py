@@ -14,7 +14,7 @@ import time
 import zlib
 from xml.etree import ElementTree
 
-from config import DATA_DIR, NAS_HOST, NAS_PORT, NAS_ROOT, NAS_USER
+from config import DATA_DIR, IMAGE_EXTENSIONS, NAS_HOST, NAS_PORT, NAS_ROOT, NAS_USER
 from core.cancellation import check_cancelled
 
 
@@ -196,15 +196,22 @@ class ScanSftp:
                 continue
         return None
 
-    def resolve_image(self,path):
-        parent,name=posixpath.split(path)
-        try:names={a.filename for a in self.listdir_attr(parent)}
-        except FileNotFoundError:return path
-        if name in names:return path
-        stem,extension=posixpath.splitext(name)
-        if extension.lower() in ('.bmp','.jpg','.jpeg'):
-            for ext in ('.bmp','.jpg','.jpeg'):
-                if stem+ext in names:return parent+'/'+stem+ext
+    def resolve_image(self, path):
+        parent, name = posixpath.split(path)
+        try:
+            names = {attr.filename for attr in self.listdir_attr(parent)}
+        except FileNotFoundError:
+            return path
+        if name in names:
+            return path
+        stem, extension = posixpath.splitext(name)
+        if extension.lower() in IMAGE_EXTENSIONS:
+            folded = {filename.casefold(): filename for filename in sorted(names, reverse=True)}
+            for ext in IMAGE_EXTENSIONS:
+                expected = stem + ext
+                actual = expected if expected in names else folded.get(expected.casefold())
+                if actual:
+                    return posixpath.join(parent, actual)
         return path
 
     def report(self):return {**self.metrics,'elapsed_seconds':round(time.monotonic()-self.started,4)}

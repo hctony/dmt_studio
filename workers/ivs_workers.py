@@ -417,6 +417,8 @@ class FollowupImageDownloadThread(QThread):
         super().__init__()
         self.candidates = candidates
         self.quantities = {code: size for code, size in quantities.items() if size > 0 and followup_code(code)}
+        self.checked = dict.fromkeys(self.quantities, 0)
+        self.unavailable = dict.fromkeys(self.quantities, 0)
         self.directory = Path(directory)
         self.combined = combined
         self.job = job
@@ -538,7 +540,7 @@ class FollowupImageDownloadThread(QThread):
         return (group[0] for code in self.quantities for group in catalog.by_code.get(code, []))
 
     def run(self):
-        from core.xml_image_lookup import iter_image_samples
+        from core.xml_image_lookup import iter_image_samples, iter_verified_cached_samples
 
         sftp = failure = None
         saved = dict.fromkeys(self.quantities, 0)
@@ -554,6 +556,10 @@ class FollowupImageDownloadThread(QThread):
             self.ssh, sftp = connect(on_client=self.set_client)
             if getattr(sftp, '_dmt_scan_session', False) is True:
                 sftp.should_stop = self.cancel.is_set
+            if self.job and self.job.get('xml') and not self.baseline.get('raw_image_code'):
+                cached = iter_verified_cached_samples(
+                    sftp, self.job['model'], self.job['lot'], self.baseline, cached, remaining,
+                    self.cancel.is_set, self.progress)
             extra = iter_image_samples(sftp, self.job['model'], self.job['lot'], self.baseline,
                                        remaining, self.cancel.is_set, self.progress) if self.job else ()
             for record in chain(cached, extra):
@@ -567,7 +573,9 @@ class FollowupImageDownloadThread(QThread):
                 used.add(key)
                 self.progress(f'{code} · {record.strip_id} · {record.machine}/{record.trial}')
                 images = self.read_images(sftp, record)
+                self.checked[code] += 1
                 if not images:
+                    self.unavailable[code] += 1
                     continue
                 check_cancelled(self.cancel.is_set)
                 self.save_images(record, images, saved[code] + 1)

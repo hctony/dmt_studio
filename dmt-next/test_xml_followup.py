@@ -96,6 +96,7 @@ class XmlFollowupTests(unittest.TestCase):
         selected = xml_followup.image_records(baseline, [original])
         self.assertEqual([record.ivs_1 for record in selected], ['OT06'])
         self.assertEqual(original.ivs_1, '9998')
+        self.assertEqual(xml_followup.image_records(baseline, [original], require_source_code=True), [])
 
     def test_en00_registration_targets_confirmed_report_coordinates_without_rank_or_rate(self):
         from core.report_trace import SKI_UNKNOWN_ALLOCATED

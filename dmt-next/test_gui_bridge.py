@@ -232,6 +232,7 @@ class GuiTests(unittest.TestCase):
             self.assertIn('3% 이상 대상 없음', detail)
             self.assertIn('이미지 대상 Strip: 0', detail)
             self.assertNotIn('이미지 후보 준비 완료', detail)
+            self.assertNotIn('저장된 이미지 후보 있음', detail)
             self.assertNotIn('후보를 찾지 못한', detail)
             self.assertNotIn('TEST-01', detail)
             row = xml_followup.read_job(identity, include_xml=True)
@@ -253,6 +254,18 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(amounts, {'EN00': 1})
                 self.assertTrue(combined)
             connect.assert_not_called()
+
+    def test_partial_image_result_labels_requested_and_saved_sets_separately(self):
+        from types import SimpleNamespace
+
+        history = self.tab(11)
+        history.worker = SimpleNamespace(job={'lot': 'TEST-'}, quantities={'EN02': 7},
+                                         checked={'EN02': 4}, unavailable={'EN02': 2})
+        history.show_download_result({'EN02': 2}, cancelled=False)
+        status = history.download_status.text()
+        self.assertIn('일부 이미지 저장 · TEST-', status)
+        self.assertIn('EN02 · 요청 세트 7 · 저장 세트 2', status)
+        self.assertIn('원본 코드 일치 후보 4 · 조명 부족 또는 읽기 실패 2', status)
 
     def test_stale_disabled_and_reentrant_clicks_refresh_without_running_twice(self):
         tab = self.tab(6)

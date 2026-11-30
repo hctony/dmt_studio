@@ -282,7 +282,7 @@ def compare(baseline, payload):
     return status, {**issues, 'image_counts': image_counts, 'xml_strip_count': len(xml)}
 
 
-def image_records(baseline, records):
+def image_records(baseline, records, *, require_source_code=False):
     """Relate original XML images to the final report's assigned defect."""
     assignments = {
         strip: {(x, y): code for x, y, code in rows}
@@ -304,5 +304,7 @@ def image_records(baseline, records):
             code = assigned.get(coord)
             if not code:
                 continue
+        if require_source_code and record.ivs_1.strip().upper() != code.upper():
+            continue
         selected.append(replace(record, ivs_1=code))
     return selected

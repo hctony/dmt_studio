@@ -6,7 +6,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from dataclasses import replace
+from dataclasses import asdict, replace
 from core.nas_cache import ScanSftp,XmlStore
 from core.nas import read_barcode_from_xml
 from core.ivs import parse_ivs_xml,build_summary
@@ -61,10 +61,13 @@ class NasPerformanceTests(unittest.TestCase):
         self.assertEqual(read_barcode_from_xml('/trial/1/one_ivs.xml',s),'RX-01')
     def test_images_resolve_actual_extension_only_when_requested_with_one_folder_listing(self):
         folder=self.root/'trial/1/Unit/U1/FC';folder.mkdir(parents=True)
-        for suffix in ('_Sub2','','_Sub1'):(folder/('p0'+suffix+'.jpg')).write_bytes(b'image')
+        names = ('P0_SUB2.JPG', 'p0.jpg', 'p0_Sub1.JPEG')
+        for name in names:
+            (folder / name).write_bytes(b'image')
         s=self.session()
-        for suffix in ('_Sub2','','_Sub1'):
-            self.assertTrue(s.resolve_image('/trial/1/Unit/U1/FC/p0'+suffix+'.bmp').endswith('.jpg'))
+        for suffix, name in zip(('_Sub2', '', '_Sub1'), names):
+            self.assertEqual(s.resolve_image('/trial/1/Unit/U1/FC/p0'+suffix+'.bmp'),
+                             '/trial/1/Unit/U1/FC/' + name)
         self.assertEqual(s.raw.lists,1);self.assertEqual(s.raw.stats,0)
     def test_mid_read_file_change_is_not_persisted(self):
         s=self.session();original=s.raw.open
@@ -311,6 +314,62 @@ class NasPerformanceTests(unittest.TestCase):
         output = list((self.root / 'export' / 'EN00').glob('*.png'))
         self.assertEqual(len(output), 1)
         self.assertIn('RX-01', output[0].name)
+
+    def test_report_image_download_revalidates_old_cached_codes_and_cold_matches(self):
+        import json
+        from PySide6.QtGui import QColor, QImage
+        from PySide6.QtWidgets import QApplication
+        from core import xml_followup
+        from workers.ivs_workers import FollowupImageDownloadThread
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        trial = '/data/AFVI1/M/RX-/9'
+        folder = self.root / trial.lstrip('/') / '1'
+        folder.mkdir(parents=True)
+        (folder.parent / 'bundle.ini').write_text('ViaMCName=AFVI1\nIndex=1\n')
+        source = f'{trial}/1/sample_ivs.xml'
+        (folder / 'sample_ivs.xml').write_text('<Root barcode="RX-01"><Unit>'
+            '<P0 unit_idx="0" ivs_1="CP08"/><P1 unit_idx="1" ivs_1="EN02"/><P2 unit_idx="2" ivs_1="EN02"/>'
+            '</Unit></Root>')
+        old_candidates = []
+        for unit in range(3):
+            pictures = folder / f'Unit/U{unit}/FC'
+            pictures.mkdir(parents=True)
+            filenames = ['p0_Sub2.bmp', 'p0.bmp', 'p0_Sub1.bmp']
+            for name in filenames[:2] if unit == 2 else filenames:
+                image = QImage(64, 64, QImage.Format_RGB32)
+                image.fill(QColor('red'))
+                self.assertTrue(image.save(str(pictures / name)))
+            old_candidates.append(DefectRecord(
+                'RX-01', 'AFVI1', 'M', 'RX-', '9', '1', 'Unit', 'FC', str(unit), '0',
+                'EN02', '', '', 'F', 0, 0, 0, 0, source,
+                [f'{trial}/1/Unit/U{unit}/FC/{name}' for name in filenames]))
+        payload = json.dumps({'schema': 'dmt-studio-ivs-v1', 'records': [asdict(record) for record in old_candidates]})
+        baseline = {'kind': xml_followup.TOP_IMAGE_JOB, 'scope': {}, 'evidence': {'RX-01': {'width': 4}},
+                    'image_assignments': {'RX-01': [[1, 1, 'EN02'], [2, 1, 'EN02'], [3, 1, 'EN02']]}}
+        session = self.session()
+        worker = FollowupImageDownloadThread({}, {'EN02': 3}, self.root / 'export', combined=True,
+                                             job={'id': 'old', 'model': 'M', 'lot': 'RX-', 'xml': True}, baseline=baseline)
+        saved, errors = [], []
+        worker.completed.connect(lambda counts, _cancelled: saved.append(counts))
+        worker.failed.connect(errors.append)
+        with patch('core.nas.NAS_ROOT', '/data'), patch('core.nas.MACHINES', ['AFVI1']), patch(
+                'core.xml_followup.read_job', return_value={'xml': payload}), patch(
+                'workers.ivs_workers.connect', return_value=(SimpleNamespace(close=lambda: None), session)), patch.object(
+                session.raw, 'open', wraps=session.raw.open) as opened:
+            worker.run()
+        self.assertEqual(errors, [])
+        self.assertEqual(saved, [{'EN02': 1}])
+        self.assertEqual(worker.checked, {'EN02': 2})
+        self.assertEqual(worker.unavailable, {'EN02': 1})
+        photo_paths = [call.args[0] for call in opened.call_args_list if call.args[0].endswith('.bmp')]
+        self.assertEqual(len(photo_paths), 3)
+        self.assertTrue(all('/U1/' in path for path in photo_paths))
+        outputs = list((self.root / 'export' / 'EN02').glob('*.png'))
+        self.assertEqual(len(outputs), 1)
+        self.assertIn('_U1_', outputs[0].name)
 
 
 class ImageCatalogTests(unittest.TestCase):

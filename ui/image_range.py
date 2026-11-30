@@ -66,6 +66,9 @@ class FollowupImageRequestDialog(QDialog):
         note = QLabel(_('코드별 세트 수를 입력하세요. 0을 입력한 코드는 건너뜁니다.'))
         note.setWordWrap(True)
         layout.addWidget(note)
+        code_note = QLabel(_('원본 XML의 ivs_1이 선택한 코드와 일치하는 이미지를 저장합니다.'))
+        code_note.setWordWrap(True)
+        layout.addWidget(code_note)
         format_note = QLabel(_('세 조명을 PNG 한 장으로 저장합니다.') if combined else
                              _('3% 이상 불량은 조명별 PNG로 저장합니다.'))
         format_note.setWordWrap(True)

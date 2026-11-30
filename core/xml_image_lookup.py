@@ -1,11 +1,14 @@
 """Locate and parse only the inspection XML needed by a report's image targets."""
 from collections import defaultdict
 from dataclasses import asdict, replace
+from pathlib import PurePosixPath
 
+from core import nas
 from core.cancellation import check_cancelled
 from core.image_catalog import ImageCatalog
 from core.ivs import find_ivs_files, parse_ivs_xml
 from core.ivs_latest import epoch_key, select_latest
+from core.models import TrialContext
 from core.nas import (
     find_fc_file, folder_index, iter_dirs, iter_lot_trials, list_lot_trials, load_valid_bundle_indexes, recent_dirs,
 )
@@ -95,10 +98,47 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
                            key=lambda path: (files[path].st_mtime or 0, path), reverse=True)
             sample = {**baseline, 'image_assignments': matching}
             for path in paths:
-                records = parse_ivs_xml(path, sftp, context, folder, should_stop=should_stop)
-                for record in image_records(sample, records):
+                records = parse_ivs_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes=remaining_codes)
+                for record in image_records(sample, records, require_source_code=True):
                     if record.ivs_1 in remaining_codes:
                         yield record
+
+
+def iter_verified_cached_samples(sftp, model, lot, baseline, candidates, remaining_codes, should_stop, progress):
+    """Reuse cached XML paths, using the original ivs_1 rather than cached report labels."""
+    after = cutoff(baseline.get('scope', {}))
+    nas_root = PurePosixPath(nas.NAS_ROOT)
+    machines = {machine.casefold() for machine in nas.MACHINES}
+    target_assignments = baseline.get('image_assignments', {})
+    visited = set()
+    sftp._dmt_lazy_images = True
+    for candidate in candidates:
+        check_cancelled(should_stop)
+        if candidate.ivs_1 not in remaining_codes:
+            continue
+        source = PurePosixPath(candidate.source_xml)
+        if source in visited or '..' in source.parts:
+            continue
+        try:
+            machine, source_model, source_lot, trial, folder, filename = source.relative_to(nas_root).parts
+        except ValueError:
+            continue
+        if (machine.casefold() not in machines or source_model.casefold() != model.casefold()
+                or source_lot.casefold() != lot.casefold() or '_ivs.xml' not in filename.lower()):
+            continue
+        visited.add(source)
+        path = source.as_posix()
+        if not _file_metadata(sftp, [path], after):
+            continue
+        progress(f'{lot} · {machine}/{trial}/{folder}')
+        context = TrialContext(machine, model, lot, trial, source.parent.parent.as_posix())
+        records = parse_ivs_xml(path, sftp, context, folder, should_stop=should_stop, allowed_codes=remaining_codes)
+        matching_strips = {record.strip_id for record in records}
+        assignments = {strip: target_assignments[strip] for strip in matching_strips if strip in target_assignments}
+        sample = {**baseline, 'image_assignments': assignments}
+        for record in image_records(sample, records, require_source_code=True):
+            if record.ivs_1 in remaining_codes:
+                yield record
 
 
 def lookup_images(sftp, model, lot, baseline, should_stop, progress):

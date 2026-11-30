@@ -18,7 +18,7 @@ from ui.worker_lifetime import start_worker
 
 STATUS = {
     'pending_images': '다운로드 요청 가능', 'queued': '대기 중', 'running': '이미지 조회 중',
-    'cancelling': '이미지 조회 중지 중', 'images_ready': '이미지 후보 준비 완료',
+    'cancelling': '이미지 조회 중지 중', 'images_ready': '저장된 이미지 후보 있음',
     'images_missing': '이미지 후보 없음', 'images_skipped': '3% 이상 대상 없음',
     'images_failed': '이미지 조회 실패',
     'verified': '검증 완료', 'difference': '차이 발견', 'incomplete': '검증 미완료', 'failed': '검증 실패',
@@ -227,9 +227,21 @@ class XmlHistoryTab(QWidget):
         self.set_download_active(False)
 
     def show_download_result(self, saved, cancelled):
-        summary = ', '.join(f'{code} {count}/{self.worker.quantities[code]}' for code, count in saved.items())
-        title = _('이미지 다운로드가 중지되었습니다.') if cancelled else _('다운로드 완료')
-        self.set_download_status(f'{title} · {self.worker.job["lot"]} · {summary}')
+        if cancelled:
+            title = _('이미지 다운로드가 중지되었습니다.')
+        elif saved == self.worker.quantities:
+            title = _('다운로드 완료')
+        else:
+            title = _('일부 이미지 저장') if any(saved.values()) else _('저장한 이미지 없음')
+        lines = [f'{title} · {self.worker.job["lot"]}']
+        for code, count in saved.items():
+            requested = self.worker.quantities[code]
+            line = f"{code} · {_('요청 세트')} {requested} · {_('저장 세트')} {count}"
+            if count < requested:
+                line += (f" · {_('원본 코드 일치 후보')} {self.worker.checked[code]}"
+                         f" · {_('조명 부족 또는 읽기 실패')} {self.worker.unavailable[code]}")
+            lines.append(line)
+        self.set_download_status('\n'.join(lines))
 
     def show_download_error(self, message):
         self.set_download_status(_('다운로드 실패') + ' · ' + message.splitlines()[-1])
@@ -276,6 +288,8 @@ class XmlHistoryTab(QWidget):
         if counts:
             lines.append(_(CANDIDATE_LABELS.get(kind, '3% 이상 불량 이미지 후보')) + ': ' +
                          ', '.join(f'{code}: {count}' for code, count in counts.items()))
+            if status == 'images_ready':
+                lines.append(_('저장된 후보는 다운로드할 때 원본 XML 코드로 확인합니다.'))
         if details.get('error'):
             lines.append(details['error'])
         self.detail.setPlainText('\n'.join(lines))
