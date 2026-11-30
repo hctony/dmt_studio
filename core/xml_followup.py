@@ -15,6 +15,10 @@ from core.utils import unit_idx_to_xy
 IMAGE_JOB = 'image-lookup-v1'
 TOP_IMAGE_JOB = 'top-images-v1'
 IMAGE_JOB_KINDS = {IMAGE_JOB, TOP_IMAGE_JOB}
+LEGACY_TOP_LOOKUP_ERRORS = (
+    "cannot access local variable '_' where it is not associated with a value",
+    "local variable '_' referenced before assignment",
+)
 
 
 def connect():
@@ -130,6 +134,14 @@ def recover(*, defer_queued=False):
             elif defer_queued or row['status'] != 'queued':
                 db.execute("UPDATE jobs SET status='pending_images', updated=? WHERE id=?",
                            (time.time(), row['id']))
+        if defer_queued:
+            # The old TOP 3 worker could fail before it opened the NAS connection.
+            db.execute('''UPDATE jobs SET status=CASE WHEN xml='' THEN 'pending_images' ELSE 'images_ready' END,
+                          updated=?, details=json_remove(details, '$.error')
+                          WHERE status='images_failed'
+                            AND CASE WHEN json_valid(baseline) THEN json_extract(baseline, '$.kind') END=?
+                            AND CASE WHEN json_valid(details) THEN json_extract(details, '$.error') END IN (?,?)''',
+                       (time.time(), TOP_IMAGE_JOB, *LEGACY_TOP_LOOKUP_ERRORS))
 
 
 def request_images(identity):

@@ -177,6 +177,41 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(list(history.range_dialog.quantities), ['SM03'])
             history.range_dialog.reject()
 
+    def test_prior_top_lookup_translation_error_becomes_retryable(self):
+        from core import xml_followup
+
+        baseline = {
+            'kind': xml_followup.TOP_IMAGE_JOB, 'strip_count': 20, 'total_units': 1600,
+            'scope': {}, 'ranking': [['OT06', 40], ['SM03', 12], ['EN02', 8]],
+            'high': ['OT06', 'SM03', 'EN02'],
+            'image_assignments': {'TEST-01': [[1, 1, 'OT06'], [2, 1, 'SM03'], [3, 1, 'EN02']]},
+            'evidence': {'TEST-01': {'width': 20}},
+        }
+        with patch.dict(os.environ, {'DMT_CACHE_DIR': str(self.root / 'cache')}), patch(
+                'workers.ivs_workers.connect') as connect:
+            unrelated = xml_followup.store_job('MODEL', 'OTHER-', baseline, 'images_failed')
+            xml_followup.finish(unrelated, 'images_failed', {'error': 'NAS authentication failed'})
+            failed = xml_followup.store_job('MODEL', 'TEST-', baseline, 'images_failed')
+            xml_followup.finish(failed, 'images_failed', {
+                'error': "cannot access local variable '_' where it is not associated with a value",
+            })
+            history = self.tab(11)
+            history.server = True
+            history.recovered = False
+            history.tick()
+            history.table.selectRow(next(i for i, row in enumerate(history.entries) if row['id'] == failed))
+            detail = history.detail.toPlainText()
+            self.assertIn('다운로드 요청 가능', detail)
+            self.assertIn('SM03: 12, EN02: 8', detail)
+            self.assertNotIn('OT06', detail)
+            self.assertNotIn('cannot access', detail)
+            self.assertEqual(xml_followup.read_job(unrelated)['status'], 'images_failed')
+            self.assertIsNone(xml_followup.claim())
+            self.action(history.top_download, 'click')
+            self.assertEqual(list(history.range_dialog.quantities), ['SM03', 'EN02'])
+            connect.assert_not_called()
+            history.range_dialog.reject()
+
     def test_stale_disabled_and_reentrant_clicks_refresh_without_running_twice(self):
         tab = self.tab(6)
         button = tab.btn_its_coordinates

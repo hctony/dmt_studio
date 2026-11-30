@@ -551,7 +551,7 @@ class FollowupImageDownloadThread(QThread):
             check_cancelled(self.cancel.is_set)
             cached = self.cached_records()
             check_cancelled(self.cancel.is_set)
-            _, sftp = connect(on_client=self.set_client)
+            self.ssh, sftp = connect(on_client=self.set_client)
             if getattr(sftp, '_dmt_scan_session', False) is True:
                 sftp.should_stop = self.cancel.is_set
             extra = iter_image_samples(sftp, self.job['model'], self.job['lot'], self.baseline,
