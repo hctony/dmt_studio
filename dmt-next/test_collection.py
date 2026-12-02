@@ -48,6 +48,52 @@ class CollectionTests(unittest.TestCase):
         first,report=self.collect();second,warm=self.collect(lot='OTHER-')
         self.assertEqual(first[self.pc][0][1].strip_id,'RX-01');self.assertEqual(second[self.pc][0][1].strip_id,'OTHER-01')
         self.assertEqual(warm['hosts'][0]['reused'],1);self.assertTrue(warm['complete'])
+
+    def test_strip_id_audit_reports_the_original_source_from_an_existing_index(self):
+        from core.collection import reports_for_inputs, write_export
+
+        source = self.txt()
+        source.write_text(
+            '0,RX-,RX-0001\nRX-,RX-0001,EOS\n'
+            '0,RX-,RX-002\nRX-,RX-002,EOS\n'
+            '0,RX-, \nRX-,,EOS\nRX-,EOL\n'
+            '0,OTHER-,OTHER-01\nOTHER-,OTHER-01,EOS\n', encoding='utf-8',
+        )
+        _, first = self.collect()
+        self.assertTrue(first['complete'])
+        finding, = first['strip_id_findings']
+        self.assertEqual((finding['process'], finding['path'], finding['lot']), ('VRS', str(source), 'RX-'))
+        self.assertEqual(finding['blank_lines'], [5, 6])
+        self.assertEqual(finding['blank_count'], 2)
+        self.assertEqual(finding['lengths'], [
+            {'length': 6, 'line': 3, 'strip_id': 'RX-002'},
+            {'length': 7, 'line': 1, 'strip_id': 'RX-0001'},
+        ])
+        with patch('core.collection.hashlib.file_digest', side_effect=AssertionError('index was rebuilt')):
+            _, cached = self.collect()
+            _, other = self.collect(lot='OTHER-')
+        self.assertEqual(cached['strip_id_findings'], [finding])
+        self.assertEqual(cached['hosts'][0]['reused'], 1)
+        self.assertTrue(other['complete'])
+        self.assertEqual(other['strip_id_findings'], [])
+        gathered = self.root / 'Gather_VRS_RX-.txt'
+        write_export(gathered, '0,RX-,RX-0001\nRX-,RX-0001,EOS\n', {}, cached['receipt'])
+        report, = reports_for_inputs([gathered], {'VRS': [gathered]})['reports']
+        self.assertEqual(report['strip_id_findings'], [finding])
+
+    def test_strip_id_audit_survives_a_parse_error_and_checks_the_rest_of_the_file(self):
+        source = self.txt()
+        source.write_text(
+            '1,RX-,RX-0001\nRX-, ,1,1,T,SM03\nRX-,EOS\n'
+            '0,RX-,RX-002\nRX-,RX-002,EOS\nRX-,EOL\n', encoding='utf-8',
+        )
+        _, result = self.collect()
+        self.assertFalse(result['complete'])
+        parse_error, = result['hosts'][0]['parse_errors']
+        self.assertEqual(parse_error, {'path': str(source), 'error': 'TXT_STRIP_MISMATCH:2'})
+        finding, = result['strip_id_findings']
+        self.assertEqual(finding['blank_lines'], [2, 3])
+        self.assertEqual([row['line'] for row in finding['lengths']], [4, 1])
     def test_snapshots_and_code_source_survive_original_change(self):
         file=self.txt();first,_=self.collect();old_snapshot=Path(first[self.pc][0][1].sources[1])
         self.txt(code='OT12');second,_=self.collect(force=True)

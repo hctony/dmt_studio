@@ -30,6 +30,11 @@ app.whenReady().then(async()=>{
   if(cells[0]!=='테스트'||cells[1]!==originalPath)throw new Error('History original values were translated');
   const proof=await win.webContents.executeJavaScript(`render(${JSON.stringify({type:'text',readonly:true,literal:true,text:'원본 경로: '+originalPath+'\n88,RX-,RX-01\nRX-,RX-01,EOS'})}).textContent`);
   if(!proof.includes(originalPath)||!proof.includes('RX-,RX-01,EOS'))throw new Error('History original proof was translated');
+  const processSource = originalPath.replace('.xml', '.TXT');
+  const stripAlert = ['VRS · RX-', processSource, '  Strip ID 공백 2 · L5, L6', '  Strip ID 자릿수 불일치'].join('\n');
+  const translatedAlert = await win.webContents.executeJavaScript('t(' + JSON.stringify(stripAlert) + ')');
+  if (!translatedAlert.includes(processSource) || !translatedAlert.includes('Strip ID 空白 2') ||
+      !translatedAlert.includes('Strip ID 長度不一致')) throw new Error('Process TXT alert or original path is incorrect');
   await delay(200);
   fs.writeFileSync(path.join(__dirname,'smoke-user-data','history-zh.png'),(await win.webContents.capturePage()).toPNG());
   await win.webContents.executeJavaScript("document.getElementById('language').value='ko';document.getElementById('language').dispatchEvent(new Event('change'))");

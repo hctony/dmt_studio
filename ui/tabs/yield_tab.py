@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from config import DEFAULT_MODEL
 from core import xml_followup
 from core.gather import load_latest_process_blocks, parse_gather_file
+from core.gather_txt import STRIP_ID_WARNING, format_strip_id_findings
 from core.ivs import load_ivs_dummy_scrap_strips
 from core.skipdata import load_skipdata_folder
 from core.utils import split_path_list, to_json_plain
@@ -586,6 +587,12 @@ class YieldTab(QWidget):
             self.summary.setdefault('rework_scope_errors',[]).append('REWORK_SCOPE_RECOLLECT_REQUIRED')
             self.summary.setdefault('report_policy_errors',[]).append('REWORK_SCOPE_RECOLLECT_REQUIRED')
         self.refresh_result()
+        collection = self.summary.get('collection_validation', {})
+        strip_id_findings = [finding for report in collection.get('reports', [])
+                             for finding in report.get('strip_id_findings', [])]
+        strip_id_findings.extend(self.summary.get('strip_id_findings', []))
+        if strip_id_findings:
+            QMessageBox.warning(self, _(STRIP_ID_WARNING), format_strip_id_findings(strip_id_findings))
         scrap_review = self.summary.get('whole_strip_review', [])
         if any(row['status'] == 'awaiting_ski' for row in scrap_review):
             QMessageBox.warning(self, _('Skipdata 갱신 필요'),
@@ -931,6 +938,7 @@ class YieldTab(QWidget):
 
     def refresh_result(self) -> None:
         summary = self.summary
+        strip_id_warning = format_strip_id_findings(summary.get('strip_id_findings', []))
         differences = summary.get('its_gathering_differences', [])
         from core.report_review import mismatch_rows
         coordinate_rows = {row['strip_id']: row for row in summary.get('ski_txt_differences', differences)}
@@ -956,6 +964,8 @@ class YieldTab(QWidget):
             self.append_scrap_review(summary)
             if differences:
                 self.result.append('\n' + _('ITS 게더링 확인 필요') + f" · {len(differences)} Strip")
+            if strip_id_warning:
+                self.result.append('\n' + _(STRIP_ID_WARNING) + '\n' + strip_id_warning)
             return
         self.result.setPlainText(
             f"LOT: {summary['lot_id']}\n"
@@ -997,6 +1007,8 @@ class YieldTab(QWidget):
         self.append_scrap_review(summary)
         if differences:
             self.result.append('\n' + _('ITS 게더링 확인 필요') + f" · {len(differences)} Strip")
+        if strip_id_warning:
+            self.result.append('\n' + _(STRIP_ID_WARNING) + '\n' + strip_id_warning)
 
         distribution = summary["xout_distribution"]
         self.xout_table.setRowCount(len(distribution))

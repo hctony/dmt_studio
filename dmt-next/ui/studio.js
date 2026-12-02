@@ -5,7 +5,19 @@ const clickRequests=new Set();
 const dictionary=window.DMT_TRANSLATIONS||{};
 const connectionButton=document.createElement('button');connectionButton.id='connection';document.querySelector('footer').prepend(connectionButton);
 const phrases=Object.keys(dictionary).filter(k=>k.length>3).sort((a,b)=>b.length-a.length);
-function t(value){const s=String(value??'');if(lang==='ko')return s;if(dictionary[s])return dictionary[s];return s.split('\n').map(line=>{if(dictionary[line])return dictionary[line];for(const key of phrases){if(line.includes(key))line=line.split(key).join(dictionary[key]);}return line;}).join('\n');}
+function t(value) {
+ const text = String(value ?? '');
+ if (lang === 'ko') return text;
+ if (dictionary[text]) return dictionary[text];
+ return text.split('\n').map(line => {
+  if (/^\s*(?:[a-z]:[\\/]|\\\\)/i.test(line)) return line;
+  if (dictionary[line]) return dictionary[line];
+  for (const key of phrases) {
+   if (line.includes(key)) line = line.split(key).join(dictionary[key]);
+  }
+  return line;
+ }).join('\n');
+}
 function tLiteral(value){const text=String(value??'');if(lang==='ko')return text;const exact=s=>dictionary[s]||s;return text.split('\n').map(line=>{const colon=line.indexOf(': ');return colon<0?exact(line):exact(line.slice(0,colon))+': '+exact(line.slice(colon+2));}).join('\n');}
 const tr=(ko,zh)=>lang==='ko'?ko:zh;
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;}

@@ -525,6 +525,31 @@ class GuiTests(unittest.TestCase):
         from openpyxl import load_workbook
         self.assertTrue(load_workbook(target).sheetnames)
 
+    def test_yield_reports_strip_id_errors_from_the_selected_process_txt(self):
+        from core.gather_txt import STRIP_ID_WARNING
+
+        txt, _ids = self.fixture()
+        txt.write_bytes(txt.read_bytes() + b'0,RX1234-,RX1234-002\nRX1234-,RX1234-002,EOS\n0,RX1234-,\nRX1234-,,EOS\n')
+        ski = self.root / 'final.ski'
+        ski.write_text('RX1234-01,1,1\n')
+        tab = self.tab(6)
+        for field in ('txt_in', 'vrs_txt_in', 'ivs_txt_in', 'ivs_json_in', 'strip_json_in', 'skipdata_in'):
+            getattr(tab, field).clear()
+        tab.model_in.setText('MODEL')
+        tab.chk_excel_fvi.setChecked(True)
+        tab.fvi_txt_in.setText(str(txt))
+        tab.ski_in.setText(str(ski))
+        tab.units_per_strip_in.setText('4')
+        tab.xout_limit_in.setText('3')
+        self.action(tab.btn_calc, 'click')
+        alert, = [data for kind, data in self.dialogs if kind == 'message' and data['title'] == STRIP_ID_WARNING]
+        self.assertIn(str(txt), alert['text'])
+        self.assertIn('FVI', alert['text'])
+        self.assertIn('Strip ID 공백 2 · L6, L7', alert['text'])
+        self.assertIn('Strip ID 자릿수 불일치', alert['text'])
+        self.assertIn('RX1234-002 (L4)', alert['text'])
+        self.assertIn(str(txt), tab.result.toPlainText())
+
     def test_yield_calculates_fvi_only_and_ignores_disabled_vrs_input(self):
         txt, ids = self.fixture()
         ski = self.root / 'final.ski'
@@ -1061,8 +1086,10 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(ivs, {'RX1234-01': []})
 
     def test_three_process_batch_export(self):
+        from core.gather_txt import STRIP_ID_WARNING
         from workers.gather_workers import GatheringWorker
-        txt,_=self.fixture();inputs=self.root/'inputs';inputs.mkdir();(inputs/'data.txt').write_bytes(txt.read_bytes())
+        txt,_=self.fixture();inputs=self.root/'inputs';inputs.mkdir();source=inputs/'data.txt'
+        source.write_bytes(txt.read_bytes() + b'0,RX1234-,RX1234-002\nRX1234-,RX1234-002,EOS\n')
         output=self.root/'output';output.mkdir();tab=self.tab(3)
         tab.lot_in.setText('RX1234-');tab.exclude_json_in.clear();tab.skipdata_in.clear();tab.ski_in.clear();tab.x_count_in.setText('2');tab.y_count_in.setText('2');tab.allowance_in.setText('3')
         self.answers['directory']=str(output)
@@ -1071,6 +1098,9 @@ class GuiTests(unittest.TestCase):
             deadline=time.monotonic()+8
             while not tab.btn_batch_export.isEnabled() and time.monotonic()<deadline:self.app.processEvents();time.sleep(.01)
             self.assertTrue(tab.btn_batch_export.isEnabled())
+            alert, = [data for kind, data in self.dialogs if kind == 'message' and data['title'] == STRIP_ID_WARNING]
+            self.assertEqual(alert['text'].count(str(source)), 3)
+            self.assertIn('RX1234-002 (L4)', tab.batch_dialog.log_edit.toPlainText())
             yield_tab = self.tab(6)
             for mode in ('VRS','FVI','IVS'):
                 self.assertEqual(Path(getattr(yield_tab,mode.lower()+'_txt_in').text()).read_text(),(output/f'Gather_{mode}_RX1234-.txt').read_text())

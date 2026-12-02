@@ -11,8 +11,11 @@ import uuid
 from contextlib import closing
 from config import DATA_DIR
 from core.cancellation import OperationCancelled
+from core.gather_txt import STRIP_ID_WARNING, StripIdAudit, format_strip_id_findings, source_findings, txt_rows
 from core.models import GatherStrip
-from core.utils import read_text_lines
+
+
+PARSER_VERSION = 3
 
 
 def cache_root():return Path(os.environ.get('DMT_CACHE_DIR',str(DATA_DIR/'cache')))
@@ -41,11 +44,12 @@ def parse_blocks(lines):
 
 def iter_blocks(lines):
     """Preserve each source block, including a later explicit zero-defect block."""
+    return _blocks(txt_rows(lines))
+
+
+def _blocks(rows):
     count=0;active=None;closed=True
-    for number,raw in enumerate(lines,1):
-        line=raw.strip()
-        if not line:continue
-        parts=[p.strip() for p in line.split(',')]
+    for number,line,parts in rows:
         if any(p.upper()=='EOS' for p in parts):
             if active is not None:
                 active['end_line']=number;count+=1;yield active;active=None
@@ -63,17 +67,18 @@ def iter_blocks(lines):
     if not count:raise ValueError('TXT_FORMAT_UNRECOGNIZED')
 
 
-def indexed_blocks(file,lot):
+def indexed_blocks(file,lot,strip_id_findings):
     root=cache_root();root.mkdir(parents=True,exist_ok=True)
     if Path(file['object']).stat().st_size!=file['size']:raise ValueError('SNAPSHOT_SIZE_MISMATCH')
     with closing(sqlite3.connect(root/'collection-index.sqlite',timeout=15)) as db, db:
         db.execute('PRAGMA journal_mode=WAL')
         db.execute('CREATE TABLE IF NOT EXISTS objects(hash TEXT PRIMARY KEY, parser INTEGER, bytes INTEGER)')
         db.execute('CREATE TABLE IF NOT EXISTS blocks(hash TEXT, ordinal INTEGER, lot TEXT, strip TEXT, payload TEXT, PRIMARY KEY(hash,ordinal))')
+        db.execute('CREATE TABLE IF NOT EXISTS strip_id_audit(hash TEXT PRIMARY KEY, findings TEXT)')
         db.execute('CREATE INDEX IF NOT EXISTS blocks_lot ON blocks(lot,strip)')
         db.execute('BEGIN IMMEDIATE')
         found=db.execute('SELECT parser FROM objects WHERE hash=?',(file['sha256'],)).fetchone()
-        if found!=(2,):
+        if found!=(PARSER_VERSION,):
             path=Path(file['object'])
             with path.open('rb') as source:
                 head=source.read(4);source.seek(0);digest=hashlib.file_digest(source,'sha256').hexdigest()
@@ -81,16 +86,32 @@ def indexed_blocks(file,lot):
             encodings=['utf-16'] if head.startswith((b'\xff\xfe',b'\xfe\xff')) else ['utf-8-sig','cp949']
             for index,encoding in enumerate(encodings):
                 db.execute('DELETE FROM blocks WHERE hash=?',(file['sha256'],))
+                audit = StripIdAudit()
                 try:
                     with path.open('r',encoding=encoding,errors='strict') as source:
-                        for ordinal,block in enumerate(iter_blocks(source)):
-                            db.execute('INSERT INTO blocks VALUES(?,?,?,?,?)',(file['sha256'],ordinal,block['lot'],block['strip'],json.dumps(block,ensure_ascii=False)))
+                        fields = txt_rows(source, audit)
+                        try:
+                            for ordinal,block in enumerate(_blocks(fields)):
+                                db.execute('INSERT INTO blocks VALUES(?,?,?,?,?)',(file['sha256'],ordinal,block['lot'],block['strip'],json.dumps(block,ensure_ascii=False)))
+                        except UnicodeDecodeError:
+                            raise
+                        except ValueError:
+                            for _row in fields:
+                                pass
+                            strip_id_findings.extend(source_findings(audit.findings(), file['path'], lot))
+                            raise
                     break
                 except UnicodeDecodeError:
                     if index==len(encodings)-1:raise
-            db.execute('INSERT OR REPLACE INTO objects VALUES(?,?,?)',(file['sha256'],2,path.stat().st_size))
+            findings = list(audit.findings())
+            db.execute('INSERT OR REPLACE INTO strip_id_audit VALUES(?,?)',(file['sha256'],json.dumps(findings,ensure_ascii=False)))
+            db.execute('INSERT OR REPLACE INTO objects VALUES(?,?,?)',(file['sha256'],PARSER_VERSION,path.stat().st_size))
+        else:
+            saved = db.execute('SELECT findings FROM strip_id_audit WHERE hash=?',(file['sha256'],)).fetchone()
+            findings = json.loads(saved[0]) if saved else []
         rows=db.execute('SELECT ordinal,payload FROM blocks WHERE hash=? AND (lot=? OR substr(strip,1,?)=?) ORDER BY ordinal',
             (file['sha256'],lot.upper(),len(lot),lot.upper())).fetchall()
+        strip_id_findings.extend(source_findings(findings, file['path'], lot, has_lot=bool(rows)))
     return [GatherStrip(b['lot'],b['strip'],list(dict.fromkeys(b['lines'])),[file['path'],file['object']],
                 source_mtime=file['mtime_ns']/1e9,source_order=order) for order,payload in rows for b in [json.loads(payload)]]
 
@@ -98,7 +119,7 @@ def indexed_blocks(file,lot):
 def collect(paths,days,lot,mode,should_stop,progress,force=False,scope=None):
     run_id=uuid.uuid4().hex
     report={'schema':'dmt-collection-v1','id':run_id,'mode':mode,'lot':lot,'hosts':[],
-            'complete':False,'started_at':time.time(),'engine':'go','rework_scope':scope or {}}
+            'complete':False,'started_at':time.time(),'engine':'go','rework_scope':scope or {},'strip_id_findings':[]}
     parsed={};job_id=None;cancelled=False
     try:
         if should_stop():raise OperationCancelled()
@@ -130,17 +151,19 @@ def collect(paths,days,lot,mode,should_stop,progress,force=False,scope=None):
             files=sorted(host.get('files') or [],key=lambda f:(f['mtime_ns'],f['path']))
             for position,file in enumerate(files,1):
                 if should_stop():raise OperationCancelled()
+                file_findings = []
                 try:
                     from core.rework_scope import cutoff, txt_timestamp
                     if txt_timestamp(file['path'],lot,file['mtime_ns']/1e9)[0] < cutoff(scope or {}):
                         host['scope_excluded']=host.get('scope_excluded',0)+1
                         continue
-                    blocks=indexed_blocks(file,lot)
+                    blocks=indexed_blocks(file,lot,file_findings)
                     if blocks:
                         from core.inspection_history import record_file
                         record_file(file,lot,mode)
                     items.extend((Path(file['path']),item) for item in blocks)
                 except Exception as error:failed.append({'path':file['path'],'error':str(error)})
+                report['strip_id_findings'].extend(dict(finding, process=mode) for finding in file_findings)
                 if position==1 or position%100==0 or position==len(files):progress(f"[INDEX] {path} · {position}/{len(files)} TXT")
             host['parse_errors']=failed;host['processed']=len(host.get('files') or [])-len(failed)-host.get('scope_excluded',0)
             host['matched_strips']=len({item.strip_id for _,item in items})
@@ -211,6 +234,9 @@ def format_report(validation, *, failures_only=False):
             lines.append(f"{report['mode']} · {host['path']} · {label} · "+_('발견/처리/실패')+f": {host.get('found',0)}/{host.get('processed',0)}/{len(host.get('errors') or [])+len(host.get('parse_errors') or [])}")
             lines.extend((host.get('errors') or [])[:3])
             lines.extend(f"{e['path']}: {e['error']}" for e in (host.get('parse_errors') or [])[:3])
+        strip_id_warnings = format_strip_id_findings(report.get('strip_id_findings', []))
+        if strip_id_warnings:
+            lines.extend((_(STRIP_ID_WARNING), strip_id_warnings))
     lines.extend(validation.get('errors',[]))
     if not failures_only:
         lines.append(_('LOT 기록 없음은 검사 완료 또는 불량 0개를 뜻하지 않습니다.'))

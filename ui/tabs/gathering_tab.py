@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 
 from config import DEFAULT_MODEL, APP_SETTINGS
 from core.gather import build_gather_output, clone_gather_strip, gather_strip_from_payload, make_full_t_lines, merge_gather_strips
+from core.gather_txt import STRIP_ID_WARNING, format_strip_id_findings
 from core.models import GatherStrip
 from core.utils import infer_lot_id_from_values, parse_excluded_strip_ids
 from ui.common_widgets import start_line_edit_lot_lookup
@@ -428,12 +429,20 @@ class GatheringModePage(QWidget):
             + output[:20000]
         )
         self.refresh_summary(summary)
+        strip_id_warning = format_strip_id_findings(summary.get('strip_id_findings', []))
         if collection:
             from core.collection import format_report
             self.result.append('\n'+format_report({'complete':collection.get('complete'),'reports':[collection]}))
+        elif strip_id_warning:
+            self.result.append('\n' + _(STRIP_ID_WARNING) + '\n' + strip_id_warning)
         if incomplete:
             self.result.setPlainText(_('수집 미완료 — 임시 결과입니다. 성적서와 공식 TXT 저장은 차단됩니다.')+'\n'+self.result.toPlainText())
-            QMessageBox.warning(self,_('수집 검증 미완료'),_('미완료 호기를 확인한 뒤 다시 수집하세요. 정상 호기의 원본과 인덱스는 재사용됩니다.'))
+            message = _('미완료 호기를 확인한 뒤 다시 수집하세요. 정상 호기의 원본과 인덱스는 재사용됩니다.')
+            if strip_id_warning:
+                message += '\n\n' + _(STRIP_ID_WARNING) + '\n' + strip_id_warning
+            QMessageBox.warning(self, _('수집 검증 미완료'), message)
+        elif strip_id_warning:
+            QMessageBox.warning(self, _(STRIP_ID_WARNING), strip_id_warning)
 
     def apply_duplicate_choices(
         self,
@@ -568,6 +577,7 @@ class GatheringTab(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.lot_lookup_thread: Optional[ModelLotListThread] = None
+        self.batch_strip_id_findings: list[dict] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -768,6 +778,7 @@ class GatheringTab(QWidget):
             from uuid import uuid4
             self.batch_export_suffix = datetime.now().strftime('_%Y%m%d-%H%M%S_') + uuid4().hex[:6]
         self.batch_current_idx = 0
+        self.batch_strip_id_findings.clear()
         self.btn_batch_export.setEnabled(False)
         
         self.batch_dialog = BatchProgressDialog(modes, self)
@@ -781,6 +792,9 @@ class GatheringTab(QWidget):
         if self.batch_current_idx >= len(self.batch_modes):
             self.batch_dialog.finish(len(self.batch_modes))
             self.btn_batch_export.setEnabled(True)
+            if self.batch_strip_id_findings:
+                QMessageBox.warning(self.batch_dialog, _(STRIP_ID_WARNING),
+                                    format_strip_id_findings(self.batch_strip_id_findings))
             return
             
         mode = self.batch_modes[self.batch_current_idx]
@@ -833,6 +847,10 @@ class GatheringTab(QWidget):
             )
             self.batch_dialog.btn_close.setEnabled(True)
             return
+        findings = summary.get('strip_id_findings', [])
+        if findings:
+            self.batch_strip_id_findings.extend(findings)
+            self.batch_dialog.append_log(_(STRIP_ID_WARNING) + '\n' + format_strip_id_findings(findings))
         filename = f"Gather_{mode}_{self.batch_file_lot}{self.batch_export_suffix}.txt"
         out_file = self.batch_out_dir / filename
         from core.collection import write_export
@@ -861,6 +879,8 @@ class GatheringTab(QWidget):
     def _on_batch_failed(self, msg: str) -> None:
         mode = self.batch_modes[self.batch_current_idx]
         self.batch_dialog.append_log(f"❌ {mode} 공정 추출 실패:\n{msg}\n")
+        if self.batch_strip_id_findings:
+            msg += '\n\n' + _(STRIP_ID_WARNING) + '\n' + format_strip_id_findings(self.batch_strip_id_findings)
         QMessageBox.critical(self, _("일괄 추출 오류"), f"{mode} 추출 중 오류 발생:\n{msg}")
         self.btn_batch_export.setEnabled(True)
 

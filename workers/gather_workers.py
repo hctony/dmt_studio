@@ -88,6 +88,7 @@ class GatheringWorker(QThread):
             txt_counts = {}
             status: list[dict] = []
             parent_warnings: list[dict] = []
+            strip_id_findings: list[dict] = []
             replaced_strip_count = 0
             duplicate_count = 0
 
@@ -101,6 +102,7 @@ class GatheringWorker(QThread):
                     self.progress.emit(message)
                 parsed_by_path,collection_report=collect(paths,self.lookback_days,self.lot,self.mode,lambda:self._stop,native_progress,force=self.force_recollect,scope=scope)
                 if self._stop:return
+                strip_id_findings = collection_report.get('strip_id_findings', [])
                 for host in collection_report['hosts']:
                     path=Path(host['path']);txt_counts[path]=host.get('found',0)
                     if host['state']!='complete' or not host.get('matched_strips'):
@@ -142,11 +144,19 @@ class GatheringWorker(QThread):
                     for txt_file in txt_files:
                         if self._stop:
                             break
+                        findings = []
                         try:
-                            parsed = parse_gather_file(txt_file, self.lot, search_stats, latest_only=True)
+                            parsed = parse_gather_file(txt_file, self.lot, search_stats, latest_only=True,
+                                                       strip_id_findings=findings)
+                            if findings and start_timestamp:
+                                first = next(iter(parsed.values()), None)
+                                modified = first.source_mtime if first is not None else txt_file.stat().st_mtime
+                                if txt_timestamp(txt_file, self.lot, modified)[0] < start_timestamp:
+                                    findings = []
                         except Exception as exc:
                             self.progress.emit(f"파싱 실패: {txt_file} ({exc})")
                             continue
+                        strip_id_findings.extend(dict(finding, process=self.mode) for finding in findings)
                         for strip_id, item in parsed.items():
                             parsed_for_path.append((txt_file, clone_gather_strip(item)))
                     parsed_by_path[path] = parsed_for_path
@@ -225,6 +235,7 @@ class GatheringWorker(QThread):
                 "status": status,
                 "collection": collection_report,
                 "parent_warnings": parent_warnings,
+                "strip_id_findings": strip_id_findings,
                 "cache": {
                     **search_stats,
                     "file_entries": len(GATHER_FILE_CACHE),

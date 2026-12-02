@@ -1,4 +1,6 @@
+import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +33,38 @@ class GatherIndexTests(unittest.TestCase):
         self.assertFalse(gather_index.recent_file(SimpleNamespace(st_birthtime=10,st_mtime=20,st_ctime=30),100))
         self.assertTrue(gather_index.recent_file(SimpleNamespace(st_birthtime=110,st_mtime=20,st_ctime=30),100))
         self.assertTrue(gather_index.recent_file(SimpleNamespace(st_birthtime=10,st_mtime=110,st_ctime=30),100))
+
+    def test_cached_parse_reports_empty_header_detail_and_eos_fields(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'DMT_CACHE_DIR': folder}):
+            path = Path(folder) / 'process.txt'
+            path.write_text('2,RX-,RX-01\nRX-,1,2,B,SM03\nRX-,   ,1,2,B,SM03\n'
+                            'RX-,EOS\n\n0,RX-\nRX-,,EOS\nRX-,EOL\n', encoding='utf-8')
+            gather.parse_gather_file(path, 'RX-')
+            findings = []
+            with patch.object(gather_index, 'read_indexed_lines', side_effect=AssertionError('memory cache missed')):
+                stats = {}
+                gather.parse_gather_file(path, 'RX-', stats, strip_id_findings=findings)
+            self.assertEqual(stats['memory_hits'], 1)
+            self.assertEqual(findings, [
+                {'lot': 'RX-', 'blank_count': 5, 'blank_lines': [2, 3, 4, 6, 7], 'lengths': [], 'path': str(path)},
+            ])
+
+    def test_upgrades_cached_headers_without_losing_an_omitted_strip_id(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'DMT_CACHE_DIR': folder}):
+            path = Path(folder) / 'multi.txt'
+            path.write_text('0,OTHER-,OTHER-01\nOTHER-,OTHER-01,EOS\n0,RX-\nRX-,EOS\n', encoding='utf-8')
+            gather.parse_gather_file(path, 'OTHER-')
+            connection = sqlite3.connect(gather_index.index_path())
+            try:
+                with connection:
+                    connection.execute('UPDATE files SET headers=?', (json.dumps([['OTHER-', 'OTHER-01']]),))
+            finally:
+                connection.close()
+            with patch.object(gather, 'read_text_lines', side_effect=AssertionError('old TXT was read again')):
+                for latest_only in (False, True):
+                    findings = []
+                    gather.parse_gather_file(path, 'RX-', latest_only=latest_only, strip_id_findings=findings)
+                    self.assertEqual(findings[0]['blank_lines'], [3, 4])
 
     def test_period_filter_and_full_history_include_uppercase_txt(self):
         with tempfile.TemporaryDirectory() as folder:

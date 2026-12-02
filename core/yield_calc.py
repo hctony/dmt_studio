@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterable
 
 from core.models import GatherStrip, YieldStripBlock
+from core.gather_txt import StripIdAudit, source_findings, txt_rows
 from core.ivs import load_ivs_records_by_strip
 from core.gather import (
     gather_line_coords,
@@ -78,7 +79,7 @@ def split_170_added_distribution(process_code_distribution: dict) -> dict:
 # Parsing yield TXT (per-strip block structure)
 # ---------------------------------------------------------------------------
 
-def parse_yield_txt(path: Path) -> dict[str, YieldStripBlock]:
+def parse_yield_txt(path: Path, *, strip_id_findings: list | None = None) -> dict[str, YieldStripBlock]:
     strips: dict[str, YieldStripBlock] = {}
     current_lot = ""
     current_strip = ""
@@ -101,11 +102,8 @@ def parse_yield_txt(path: Path) -> dict[str, YieldStripBlock]:
     except OSError:
         return {}
 
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            continue
-        parts = [part.strip() for part in line.split(",")]
+    audit = StripIdAudit() if strip_id_findings is not None else None
+    for _number, line, parts in txt_rows(lines, audit):
         tail = parts[-1].upper()
         if tail in {"EOS", "EOL"}:
             flush()
@@ -129,6 +127,8 @@ def parse_yield_txt(path: Path) -> dict[str, YieldStripBlock]:
             if found_strip:
                 current_lines.append(line)
     flush()
+    if audit is not None:
+        strip_id_findings.extend(source_findings(audit.findings(), path))
     return strips
 
 
@@ -556,8 +556,9 @@ def _calculate_yield_summary_many(
     archived_txt_strips: set[str] = set()
     awaiting_ski_strips: set[str] = set()
     vrs_fvi_merged_strips: set[str] = set()
+    strip_id_findings = []
     for txt_path in txt_paths:
-        parsed = parse_yield_txt(txt_path)
+        parsed = parse_yield_txt(txt_path, strip_id_findings=strip_id_findings)
         for strip_id, block in parsed.items():
             target = blocks.setdefault(strip_id, YieldStripBlock(lot=block.lot, strip_id=block.strip_id))
             source = str(txt_path)
@@ -752,6 +753,7 @@ def _calculate_yield_summary_many(
         "clean_txt_strip_count": len(clean_txt_strips),
         "clean_txt_strips": clean_txt_strips,
         "report_trace":legacy_trace.snapshot(),
+        "strip_id_findings": strip_id_findings,
         "whole_strip_review": scrap_review.rows,
         "its_gathering_differences": its_gathering_differences,
         "ski_txt_differences": ski_txt_differences,
@@ -919,12 +921,15 @@ def _calculate_yield_summary_by_process(
     process_replaced: dict[str, int] = {}
     process_selected_sources = {}
     process_selected_origins = {}
+    strip_id_findings = []
     for process, paths in process_inputs.items():
         selected = {}
         origins = {}
+        findings = []
         blocks, replaced = load_latest_process_blocks(paths, json_lot_id, bbt_map, ski_map, selected, its_history,
             ski_path.stat().st_mtime if ski_path and ski_path.is_file() else 0,rework_scope,txt_first,
-            selected_origins=origins) if paths else ({}, 0)
+            selected_origins=origins, strip_id_findings=findings) if paths else ({}, 0)
+        strip_id_findings.extend(dict(finding, process=process) for finding in findings)
         process_selected_sources[process] = selected
         process_selected_origins[process] = origins
         process_blocks[process] = blocks
@@ -1480,6 +1485,7 @@ def _calculate_yield_summary_by_process(
         "process_code_distribution": process_code_distribution,
         "report_code_distribution": report_code_distribution,
         "report_trace": report_trace.snapshot(),
+        "strip_id_findings": strip_id_findings,
         "collection_validation": collection_validation,
         "its_validation": {'enabled':bool(its_history),'strips':its_audits,'auto_pass':bool(its_audits) and all(a['auto_pass'] for a in its_audits) and set(expected_strip_ids).issubset(its_history),
             'untracked_strips':sorted(set(expected_strip_ids)-set(its_history)) if its_history else []},

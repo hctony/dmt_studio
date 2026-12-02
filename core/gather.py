@@ -6,13 +6,14 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
+from core.gather_txt import StripIdAudit, source_findings, txt_rows
 from core.models import GatherStrip
 from core.utils import read_text_lines
 
 # ---------------------------------------------------------------------------
 # Module-level caches (cleared on restart, keyed by path/mtime/size/lot)
 # ---------------------------------------------------------------------------
-GATHER_FILE_CACHE: dict[tuple[str, int, int, str, int, bool], dict[str, GatherStrip]] = {}
+GATHER_FILE_CACHE: dict[tuple[str, int, int, str, int, bool], tuple[dict[str, GatherStrip], list[dict]]] = {}
 GATHER_TXT_LIST_CACHE: dict[tuple[str, float], list[Path]] = {}
 
 
@@ -217,7 +218,7 @@ def build_gather_duplicate_conflict(
 # ---------------------------------------------------------------------------
 
 def parse_gather_file(path: Path, lot: str, stats: dict | None = None, *,
-                      latest_only: bool = False) -> dict[str, GatherStrip]:
+                      latest_only: bool = False, strip_id_findings: list | None = None) -> dict[str, GatherStrip]:
     try:
         stat_info = path.stat()
         source_mtime = stat_info.st_mtime
@@ -226,7 +227,10 @@ def parse_gather_file(path: Path, lot: str, stats: dict | None = None, *,
         cached = GATHER_FILE_CACHE.get(cache_key)
         if cached is not None:
             if stats is not None: stats['memory_hits'] = stats.get('memory_hits', 0) + 1
-            return cached
+            blocks, findings = cached
+            if strip_id_findings is not None:
+                strip_id_findings.extend(findings)
+            return blocks
     except OSError:
         return {}
 
@@ -266,11 +270,8 @@ def parse_gather_file(path: Path, lot: str, stats: dict | None = None, *,
                 target.sources.append(source)
 
     expected_lot = lot.strip().upper()
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            continue
-        parts = [part.strip() for part in line.split(",")]
+    audit = StripIdAudit()
+    for _number, line, parts in txt_rows(lines, audit):
         if parts[-1].upper() in {"EOS", "EOL"}:
             flush()
             current_lot = ""
@@ -304,8 +305,11 @@ def parse_gather_file(path: Path, lot: str, stats: dict | None = None, *,
                 current_lines.append(line)
     if not latest_only:
         flush()
+    findings = list(source_findings(audit.findings(), path, lot, has_lot=bool(result)))
     if cache_key[0]:
-        GATHER_FILE_CACHE[cache_key] = result
+        GATHER_FILE_CACHE[cache_key] = (result, findings)
+    if strip_id_findings is not None:
+        strip_id_findings.extend(findings)
     return result
 
 
@@ -398,11 +402,12 @@ def load_latest_process_blocks(
     txt_first: bool = False,
     *,
     selected_origins: dict[str, list[str]] | None = None,
+    strip_id_findings: list | None = None,
 ) -> tuple[dict[str, GatherStrip], int]:
     merged: dict[str, GatherStrip] = {}
     replaced_count = 0
     for txt_path in sorted(txt_paths, key=lambda path: (path.stat().st_mtime, str(path))):
-        parsed = parse_gather_file(txt_path, lot_id, latest_only=txt_first)
+        parsed = parse_gather_file(txt_path, lot_id, latest_only=txt_first, strip_id_findings=strip_id_findings)
         from core.its_validation import source_clock_map
         clocks=source_clock_map(txt_path)
         for strip_id, item in parsed.items():
