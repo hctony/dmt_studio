@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 import time
+from contextlib import closing
 from unittest.mock import patch
 from pathlib import Path
 
@@ -111,16 +112,20 @@ class GuiTests(unittest.TestCase):
 
     def test_top_images_backfills_only_selected_lot_and_registers_new_low_rate_report(self):
         from core import xml_followup, yield_handoff
+        from openpyxl import Workbook
 
         with patch.object(yield_handoff, 'DATA_DIR', self.root), patch.dict(os.environ, {
                 'DMT_CACHE_DIR': str(self.root / 'cache')}):
+            bbt_folder = self.root / 'MODEL&0075'
+            bbt_folder.mkdir()
             for lot in ('OLDER-', 'NEWEST-'):
                 strip = lot + '01'
                 ski = self.root / f'{lot}.ski'
                 ski.write_text(f'{strip},1,1\n')
                 gather = f'1,{lot},{strip}\n{lot},{strip},1,1,T,SM03\n{lot},{strip},EOS\n{lot},EOL\n'
                 self.assertTrue(yield_handoff.remember('MODEL', lot, kind='VRS', output=gather, config={
-                    'x_count': 22, 'y_count': 4, 'allowance': 18, 'ski_path': str(ski)}))
+                    'x_count': 22, 'y_count': 4, 'allowance': 18, 'ski_path': str(ski),
+                    'skipdata_path': str(bbt_folder)}))
 
             tab = self.tab(6)
             self.assertTrue(tab.btn_download_top_images.isVisible())
@@ -146,8 +151,10 @@ class GuiTests(unittest.TestCase):
             self.answers['save'] = str(report)
             self.action(tab.btn_export_excel, 'click')
             self.assertTrue(report.exists(), self.dialogs)
+            self.assertIn('MODEL#0075.xlsx', [dialog['path'] for kind, dialog in self.dialogs if kind == 'save'])
             entries = xml_followup.list_jobs()
             self.assertCountEqual([(row['lot'], row['kind']) for row in entries], [
+                ('NEWEST-', xml_followup.REPORT_STRIP_JOB),
                 ('NEWEST-', xml_followup.TOP_IMAGE_JOB), ('NEWEST-', xml_followup.CODE_IMAGE_JOB),
                 ('OLDER-', xml_followup.TOP_IMAGE_JOB)])
             self.assertIsNone(xml_followup.claim())
@@ -184,6 +191,69 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(dialog.windowTitle(), '불량 코드 선택 다운로드')
             self.assertEqual([dialog.code.itemText(i) for i in range(dialog.code.count())], ['SM03'])
             dialog.reject()
+
+            self.action(history.strip_transfer, 'click')
+            transfer = history.strip_transfer_dialog
+            self.assertEqual(transfer.snapshot['strip_ids'], ['NEWEST-01'])
+            self.assertEqual(transfer.snapshot['report_file'], report.name)
+            self.assertIn('성적서 Strip ID 1', transfer.report_status.text())
+            self.assertIn(transfer.windowTitle(), [dialog.windowTitle() for dialog in self.c.open_dialogs()])
+
+            workbook = self.root / 'transfer.xlsx'
+            with closing(Workbook()) as book:
+                book.active.append(['NEWEST-01', None, None, '2026-12-01 15:00'])
+                complete = book.create_sheet('Updated')
+                complete.append(['NEWEST-01', None, None, '2026-12-01 15:00', '2026-12-01 15:05'])
+                book.save(workbook)
+            self.answers['file'] = str(workbook)
+            self.action(transfer.open_xlsx, 'click')
+            self.assertTrue(transfer.worker.wait(5000))
+            self.app.processEvents()
+            self.assertIn('D·E 중 공백 있음 1', transfer.result_status.text())
+            self.assertEqual(transfer.table.item(0, 0).text(), 'NEWEST-01')
+            self.assertEqual(transfer.table.item(0, 1).text(), 'E열 공백')
+            self.action(transfer.sheet, 'select', 1)
+            self.assertTrue(transfer.worker.wait(5000))
+            self.app.processEvents()
+            self.assertIn('D·E 시간 확인 1', transfer.result_status.text())
+            self.assertEqual(transfer.table.rowCount(), 0)
+            transfer.reject()
+
+    def test_strip_transfer_extracts_old_exact_history_and_can_load_a_yield_result(self):
+        from core import xml_followup
+
+        with patch.dict(os.environ, {'DMT_CACHE_DIR': str(self.root / 'cache')}):
+            history = self.tab(11)
+            legacy = xml_followup.store_job('MODEL', 'OLD-', {
+                'strips': ['OLD-01', 'OLD-02'], 'processes': {'IVS': {}}, 'total_units': 176,
+            }, 'verified')
+            history.refresh()
+            row = next(i for i, entry in enumerate(history.entries) if entry['id'] == legacy)
+            self.action(history.table, 'table', row=row)
+            self.action(history.strip_transfer, 'click')
+            self.assertEqual(history.strip_transfer_dialog.snapshot['strip_ids'], ['OLD-01', 'OLD-02'])
+            history.strip_transfer_dialog.reject()
+
+            image = xml_followup.store_job('MODEL', 'IMAGE-', {'kind': xml_followup.TOP_IMAGE_JOB, 'ranking': []},
+                                           'pending_images')
+            history.refresh()
+            row = next(i for i, entry in enumerate(history.entries) if entry['id'] == image)
+            self.action(history.table, 'table', row=row)
+            self.action(history.strip_transfer, 'click')
+            transfer = history.strip_transfer_dialog
+            self.assertFalse(transfer.open_xlsx.isEnabled())
+            summary = self.root / 'old-yield.json'
+            payload = {'schema': 'dmt-studio-yield-summary-v1', 'summary': {
+                'lot_id': 'IMAGE-', 'total_strips': 1, 'report_trace': {'selected_strip_ids': ['IMAGE-01']}}}
+            summary.write_text(json.dumps(payload), encoding='utf-8')
+            self.answers['file'] = str(summary)
+            self.action(transfer.load_json, 'click')
+            self.assertTrue(transfer.open_xlsx.isEnabled())
+            output = self.root / 'strip-id.json'
+            self.answers['save'] = str(output)
+            self.action(transfer.save_json, 'click')
+            self.assertEqual(json.loads(output.read_text(encoding='utf-8'))['strip_ids'], ['IMAGE-01'])
+            transfer.reject()
 
     def test_prior_top_lookup_translation_error_becomes_retryable(self):
         from core import xml_followup

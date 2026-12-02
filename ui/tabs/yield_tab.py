@@ -818,6 +818,7 @@ class YieldTab(QWidget):
         payload = {
             "schema": "dmt-studio-yield-summary-v1",
             **summary,
+            "model_name": self.model_in.text().strip(),
             "existing_process_bbt_defect_summary": summary.get("existing_bbt_defect_summary", {}),
             "existing_bbt_defect_code_totals": summary.get("existing_bbt_code_distribution", {}),
             "existing_bbt_process_defect_totals": summary.get("existing_bbt_process_code_distribution", {}),
@@ -872,11 +873,13 @@ class YieldTab(QWidget):
             QMessageBox.critical(self, _("템플릿 오류"), str(exc))
             return
 
+        from core.strip_transfer import report_filename
+
         lot = str(self.summary.get("lot_id", "yield_summary")).strip() or "yield_summary"
         output_path, _ext = QFileDialog.getSaveFileName(
             self,
             _("1차 성적서 저장"),
-            f"{lot}_1차성적서.xlsx",
+            report_filename(lot, self.skipdata_in.text()),
             "Excel Files (*.xlsx)",
         )
         if not output_path:
@@ -899,6 +902,10 @@ class YieldTab(QWidget):
             )
             if total_defects != ng:
                 msg += _("⚠ 불량 합계와 NG 수량이 다릅니다. 공정 선택 또는 Dummy/170 처리 확인 요망.\n")
+            try:
+                xml_followup.register_report_strips(report['model_name'], self.summary, output_path)
+            except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
+                msg += '\n' + _('성적서 Strip ID 이력 저장 실패') + ' · ' + str(error)
             high = result.get("high_rate_codes", [])
             if self.summary.get('total_strips'):
                 try:

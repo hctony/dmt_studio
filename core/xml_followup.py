@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
 import json
+from pathlib import PureWindowsPath
 import re
 import sqlite3
 import time
@@ -18,6 +19,7 @@ TOP_IMAGE_JOB = 'top-images-v1'
 EN00_IMAGE_JOB = 'en00-images-v1'
 EN00 = 'EN00'
 CODE_IMAGE_JOB = 'code-images-v1'
+REPORT_STRIP_JOB = 'report-strips-v1'
 IMAGE_JOB_KINDS = {IMAGE_JOB, TOP_IMAGE_JOB, EN00_IMAGE_JOB, CODE_IMAGE_JOB}
 COMBINED_IMAGE_JOB_KINDS = {TOP_IMAGE_JOB, EN00_IMAGE_JOB}
 LEGACY_TOP_LOOKUP_ERRORS = (
@@ -78,6 +80,18 @@ def register_code_selection(model, summary, report):
                 'total_units': summary['total_units'], 'scope': image_scope(summary), 'code_counts': counts,
                 'process_counts': image_process_counts(report, counts)}
     return store_job(model, lot, baseline, 'pending_images')
+
+
+def register_report_strips(model, summary, output_path):
+    from core.strip_transfer import strip_list
+
+    lot = str(summary['lot_id']).strip()
+    if not lot:
+        raise ValueError('REPORT_STRIPS_MISSING_LOT')
+    snapshot = strip_list(model, lot, summary.get('report_trace', {}).get('selected_strip_ids'), summary.get('total_strips'))
+    baseline = {'kind': REPORT_STRIP_JOB, **snapshot, 'total_units': summary['total_units'],
+                'report_file': PureWindowsPath(output_path).name, 'report_saved_ns': time.time_ns()}
+    return store_job(model, lot, baseline, 'report_saved')
 
 
 def image_codes(baseline):
@@ -259,7 +273,7 @@ def list_jobs(model='', lot='', limit=200):
             ORDER BY created DESC,id DESC LIMIT ?''', (model, lot, limit))]
 
 
-def latest_image_job_id(model, lot, kind):
+def latest_job_id(model, lot, kind):
     with closing(connect()) as db:
         row = db.execute('''SELECT id FROM jobs WHERE model=? COLLATE NOCASE AND lot=? COLLATE NOCASE
                             AND CASE WHEN json_valid(baseline) THEN json_extract(baseline, '$.kind') END=?

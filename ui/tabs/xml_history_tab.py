@@ -22,10 +22,12 @@ STATUS = {
     'images_missing': '이미지 후보 없음', 'images_skipped': '3% 이상 대상 없음',
     'images_failed': '이미지 조회 실패',
     'verified': '검증 완료', 'difference': '차이 발견', 'incomplete': '검증 미완료', 'failed': '검증 실패',
+    'report_saved': '성적서 Strip ID 저장됨',
 }
 KIND_LABELS = {
     xml_followup.IMAGE_JOB: '3% 이상', xml_followup.TOP_IMAGE_JOB: 'TOP 3',
     xml_followup.EN00_IMAGE_JOB: 'EN00', xml_followup.CODE_IMAGE_JOB: '불량 코드 선택',
+    xml_followup.REPORT_STRIP_JOB: '성적서 Strip ID',
 }
 CANDIDATE_LABELS = {
     xml_followup.TOP_IMAGE_JOB: 'TOP 3 불량 이미지 후보',
@@ -76,7 +78,9 @@ class XmlHistoryTab(QWidget):
         self.lot_filter = QLineEdit()
         refresh = QPushButton(_('새로고침'))
         refresh.clicked.connect(self.refresh)
-        for widget in (QLabel(_('모델')), self.model_filter, QLabel('LOT'), self.lot_filter, refresh):
+        self.strip_transfer = QPushButton(_('성적서 Strip ID 전송 검증'))
+        self.strip_transfer.clicked.connect(self.open_strip_transfer)
+        for widget in (QLabel(_('모델')), self.model_filter, QLabel('LOT'), self.lot_filter, refresh, self.strip_transfer):
             search.addWidget(widget)
         layout.addLayout(search)
         self.table = QTableWidget(0, 6)
@@ -139,6 +143,31 @@ class XmlHistoryTab(QWidget):
         row = self.table.currentRow()
         return self.entries[row]['id'] if 0 <= row < len(self.entries) else None
 
+    def open_strip_transfer(self):
+        from core.strip_transfer import strip_list
+        from ui.strip_transfer_dialog import StripTransferDialog
+
+        row = self.table.currentRow()
+        if not 0 <= row < len(self.entries):
+            QMessageBox.information(self, self.strip_transfer.text(), _('이력에서 검증할 LOT를 선택하세요.'))
+            return
+        selected = self.entries[row]
+        model, lot = selected['model'], selected['lot']
+        kind = xml_followup.REPORT_STRIP_JOB
+        entry = xml_followup.read_job(selected['id'])
+        baseline = json.loads(entry['baseline']) if entry else {}
+        if selected['kind'] == kind:
+            snapshot = baseline or None
+        elif selected['kind'] is None and 'processes' in baseline and isinstance(baseline.get('strips'), list):
+            # Older full XML verification jobs kept the exact exported TXT population.
+            snapshot = strip_list(model, lot, baseline['strips'])
+        else:
+            identity = xml_followup.latest_job_id(model, lot, kind)
+            report = xml_followup.read_job(identity) if identity else None
+            snapshot = json.loads(report['baseline']) if report else None
+        self.strip_transfer_dialog = StripTransferDialog(model, lot, snapshot, self)
+        self.strip_transfer_dialog.show()
+
     def open_selected_request(self, kind):
         title = self.download_buttons[kind].text()
         row = self.table.currentRow()
@@ -154,7 +183,7 @@ class XmlHistoryTab(QWidget):
             return
         selected = self.entries[row]
         identity = selected['id'] if selected['kind'] == kind else (
-            xml_followup.latest_image_job_id(selected['model'], selected['lot'], kind))
+            xml_followup.latest_job_id(selected['model'], selected['lot'], kind))
         if not identity and kind == xml_followup.CODE_IMAGE_JOB:
             self.open_image_request(selected['id'], request_kind=kind)
             return
@@ -352,6 +381,8 @@ class XmlHistoryTab(QWidget):
         strip_count = baseline.get('strip_count', len(baseline.get('strips', [])))
         lines = [label,
                  _('성적서 집계 Strip / Unit') + f": {strip_count} / {baseline.get('total_units', 0)}"]
+        if kind == xml_followup.REPORT_STRIP_JOB:
+            lines.append(baseline['report_file'])
         if baseline.get('raw_image_code') == xml_followup.EN00:
             lines.append(_('선택한 LOT의 원본 검사 XML에서 EN00을 조회합니다.'))
         elif kind == xml_followup.CODE_IMAGE_JOB:

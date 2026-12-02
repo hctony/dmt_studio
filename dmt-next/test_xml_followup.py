@@ -1,4 +1,5 @@
 from contextlib import closing
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -6,11 +7,72 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from core import xml_followup
+from core import strip_transfer, xml_followup
 from core.yield_calc import calculate_yield_summary_by_process
 
 
 class XmlFollowupTests(unittest.TestCase):
+    def test_report_saves_keep_the_population_of_each_export(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'DMT_CACHE_DIR': folder + '/cache'}):
+            summary = {'lot_id': 'RX-', 'total_strips': 2, 'total_units': 176,
+                       'report_trace': {'selected_strip_ids': ['RX-0001', 'RX-0002']}}
+            older = xml_followup.register_report_strips('MODEL', summary, r'D:\Backup\MODEL#0075.xlsx')
+            summary['report_trace']['selected_strip_ids'] = ['RX-0002', 'RX-0003']
+            newer = xml_followup.register_report_strips('MODEL', summary, r'D:\Backup\MODEL#0076.xlsx')
+            self.assertNotEqual(older, newer)
+            self.assertEqual(xml_followup.latest_job_id('model', 'rx-', xml_followup.REPORT_STRIP_JOB), newer)
+            older_entry = xml_followup.read_job(older)
+            self.assertEqual(older_entry['status'], 'report_saved')
+            previous = json.loads(older_entry['baseline'])
+            self.assertEqual(previous['report_file'], 'MODEL#0075.xlsx')
+            self.assertEqual(previous['strip_ids'], ['RX-0001', 'RX-0002'])
+            self.assertEqual(previous['strip_count'], 2)
+            self.assertIsNone(xml_followup.claim())
+            self.assertEqual(strip_transfer.report_filename('RX-', r'\\server\Backup\MODEL&0075'), 'MODEL#0075.xlsx')
+            self.assertEqual(strip_transfer.report_filename('RX-', 'D:/Backup/BBT'), 'RX-_1차성적서.xlsx')
+
+    def test_strip_transfer_checks_each_unique_strip_and_preserves_the_workbook(self):
+        from openpyxl import Workbook
+
+        ids = [f'RX-{i:04d}' for i in range(1, 8)]
+        snapshot = strip_transfer.strip_list('MODEL', 'RX-', [*ids, ' rx-0001 '], total=7)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'transfer.xlsx'
+            with closing(Workbook()) as book:
+                book.active.title = 'Index'
+                data = book.create_sheet('Gathering')
+                book.active = data
+                for row in (
+                    ['Strip ID', None, None, 'D time', 'E time'],
+                    [' rx-0001 ', None, None, datetime(2026, 12, 1, 9), 0],
+                    ['RX-RX-0002', None, None, '09:00'],
+                    ['RX0003', None, None, None, '09:15'],
+                    ['RX-0004', None, None, ' ', None],
+                    ['OTHER-0005', None, None, '09:00', '09:15'],
+                    ['RX-0006', None, None, '09:00'],
+                    ['RX-0006', None, None, None, '09:15'],
+                    ['RX-0007'],
+                    ['RX-0007', None, None, '09:00', '09:15'],
+                ):
+                    data.append(row)
+                book.save(path)
+
+            original = path.read_bytes()
+            result = strip_transfer.compare_xlsx(path, snapshot)
+            self.assertEqual(result['sheet'], 'Gathering')
+            self.assertEqual(result['sheets'], ['Index', 'Gathering'])
+            self.assertEqual((result['matched'], result['missing_a'], result['blank_time']), (2, 1, 4))
+            self.assertEqual(result['rows'], [
+                ('RX-0002', 'blank_e', '3', '09:00', ''),
+                ('RX-0003', 'blank_d', '4', '', '09:15'),
+                ('RX-0004', 'blank_de', '5', '', ''),
+                ('RX-0005', 'missing_a', '', '', ''),
+                ('RX-0006', 'blank_e', '7', '09:00', ''),
+                ('RX-0006', 'blank_d', '8', '', '09:15'),
+            ])
+            self.assertEqual(strip_transfer.compare_xlsx(path, snapshot, 'Index')['missing_a'], 7)
+            self.assertEqual(path.read_bytes(), original)
+
     def test_txt_only_population_and_high_rate_filter(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
             'DMT_CACHE_DIR': str(Path(folder) / 'cache'),

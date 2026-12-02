@@ -1,6 +1,6 @@
 {
   "name": "dmt-analysis-next",
-  "version": "0.4.49",
+  "version": "0.4.50",
   "private": true,
   "main": "desktop.js",
   "scripts": {
