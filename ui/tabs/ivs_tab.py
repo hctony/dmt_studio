@@ -221,7 +221,7 @@ class IvsStudioTab(QWidget):
         self.scan_thread.finished.connect(self.on_scan_finished)
         self.scan_thread.failed.connect(self.on_scan_failed)
         self.scan_thread.cancelled.connect(self.on_scan_cancelled)
-        start_worker(self, self.scan_thread)
+        start_worker(self, self.scan_thread, stop_button=self.btn_stop)
 
     def stop_scan(self) -> None:
         if self.scan_thread and self.scan_thread.isRunning():

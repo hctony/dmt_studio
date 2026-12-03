@@ -1,7 +1,29 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
 const {NetworkServer,within}=require('./network-server'),{Measurement}=require('./measurement');
 async function fixture(t,concurrency=1){const root=await fs.mkdtemp(path.join(os.tmpdir(),'dmt-network-test-'));const sources=path.join(root,'sources');await fs.mkdir(sources);const clients=[];const measurement=new Measurement(root);
- const createClient=(emit,options)=>{const client={options,pending:new Map(),busy:false,failure:null,snapshot:{root:{id:'root'},context:{lot_in:'TEST-'}},async call(method,args){if(method==='gui.action'&&args.action==='click'){this.busy=true;this.snapshot.busy=true;emit({event:'snapshot',snapshot:{...this.snapshot}});return true;}if(method==='dialog.reply'){this.busy=false;this.snapshot.busy=false;emit({event:'snapshot',snapshot:{...this.snapshot}});return true;}if(method==='gui.action'&&args.action==='input')this.input=args.value;return this.snapshot;},async stopForUpdate(){this.closed=true;},close(){this.closed=true;}};clients.push(client);return client;};
+ const createClient=(emit,options)=>{
+  const client={options,pending:new Map(),busy:false,failure:null,taskId:'task-'+clients.length,
+   snapshot:{root:{id:'root'},context:{lot_in:'TEST-'}},
+   async call(method,args){
+    if(method==='gui.action'&&args.action==='click'){
+     this.busy=true;this.snapshot.busy=true;emit({event:'snapshot',snapshot:{...this.snapshot}});return true;
+    }
+    if(method==='gui.action'&&args.action==='stop-task'){
+     if(!this.busy||args.id!==this.taskId)return {applied:false,reason:'task-stale'};
+     this.busy=false;this.snapshot.busy=false;emit({event:'snapshot',snapshot:{...this.snapshot}});return {applied:true,background:false};
+    }
+    if(method==='dialog.reply'){
+     this.busy=false;this.snapshot.busy=false;emit({event:'snapshot',snapshot:{...this.snapshot}});return true;
+    }
+    if(method==='gui.action'&&args.action==='input')this.input=args.value;
+    return this.snapshot;
+   },
+   async stopForUpdate(){this.closed=true;},
+   close(){this.closed=true;}
+  };
+  clients.push(client);
+  return client;
+ };
  const local=createClient(()=>{},{});const server=new NetworkServer({root,uiDir:path.join(__dirname,'ui'),createClient,seed:async()=>({'yield/model':'TEST'}),local,measurement,version:'test'});server.config.host='127.0.0.1';server.config.port=0;server.config.concurrency=concurrency;server.config.roots=[sources];await server.start();const base=server.addresses()[0];
  const api=async(index,route='/api/status',payload,headers={})=>fetch(base+route,{method:payload===undefined?'GET':'POST',headers:{Authorization:'Bearer '+server.config.clients[index].token,...headers},body:payload===undefined?undefined:JSON.stringify(payload)});
  const rpc=async(i,method,args)=>{const res=await api(i,'/api/rpc',{method,args});const value=await res.json();if(!res.ok)throw new Error(value.error);return value;};
@@ -23,6 +45,24 @@ test('queued client can cancel without touching the running client',{timeout:100
  assert.equal(s.server.queue.length,0);
  assert.equal(s.server.leases.size,1);
  await s.rpc(0,'dialog.reply',{id:1});
+});
+test('a progress stop reaches only its own active client and releases the next queued job',{timeout:10000},async t=>{
+ const s=await fixture(t);
+ await s.rpc(0,'gui.action',{action:'click'});
+ const [first]=s.server.sessions.values();
+ const queued=s.rpc(1,'gui.action',{action:'click'});
+ for(let attempt=0;attempt<250&&s.server.queue.length===0;attempt++)await new Promise(resolve=>setTimeout(resolve,20));
+ assert.equal(s.server.queue.length,1);
+ const request={action:'stop-task',id:first.client.taskId};
+ assert.equal((await s.rpc(1,'gui.action',request)).applied,false);
+ assert.equal(first.client.busy,true);
+ assert.equal((await s.rpc(0,'gui.action',request)).applied,true);
+ await queued;
+ const second=[...s.server.sessions.values()][1];
+ assert.equal(second.client.busy,true);
+ assert.equal(s.measurement.runs.find(run=>run.client===first.id).outcome,'cancelled');
+ assert.equal((await s.rpc(0,'gui.action',request)).applied,false);
+ await s.rpc(1,'dialog.reply',{id:1});
 });
 test('browser reconnect sees only outstanding dialogs, not old completed saves',async t=>{const s=await fixture(t);await s.api(0);const session=[...s.server.sessions.values()][0];s.server.observe(session,{event:'dialog',dialog:{id:1,kind:'save'}});await s.rpc(0,'dialog.reply',{id:1,value:'out.json'});s.server.observe(session,{event:'dialog',dialog:{id:2,kind:'message',level:'information'}});const events=await(await s.api(0,'/api/events?after=0')).json();assert.deepEqual(events.events.filter(e=>e.event==='dialog').map(e=>e.dialog.id),[2]);});
 test('remote browsing rejects traversal and symlinks; downloads belong to the key',async t=>{const s=await fixture(t);await s.api(0);await s.api(1);const sessions=Array.from(s.server.sessions.values());await fs.writeFile(path.join(s.sources,'allowed.txt'),'source');await fs.writeFile(path.join(s.root,'private.txt'),'private');assert.equal((await s.api(0,'/api/browse',{path:s.sources})).status,200);assert.equal((await s.api(0,'/api/browse',{path:path.join(s.sources,'../private.txt')})).status,403);assert.equal((await s.api(0,'/api/browse',{path:path.join(s.root,'.env')})).status,403);

@@ -29,6 +29,7 @@ class GatheringWorker(QThread):
     progress = Signal(str)
     finished = Signal(list, str, dict)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(
         self,
@@ -67,12 +68,18 @@ class GatheringWorker(QThread):
         self.force_recollect=bool(force_recollect)
         self._stop = False
         self.rework_scope = rework_scope
+        self.dmt_progress = {'stage': '게더링 집계', 'value': 0, 'max': 0, 'detail': f'{mode} · {lot}'}
 
     def stop(self) -> None:
         self._stop = True
 
+    def check_stop(self) -> None:
+        if self._stop:
+            raise OperationCancelled()
+
     def run(self) -> None:
         try:
+            self.check_stop()
             from core.rework_scope import load as load_scope, cutoff, txt_timestamp
             scope = self.rework_scope if self.rework_scope is not None else load_scope(self.model, self.lot)
             start_timestamp = cutoff(scope)
@@ -98,10 +105,11 @@ class GatheringWorker(QThread):
             collection_report=None
             if collection_enabled():
                 def native_progress(message):
-                    self.dmt_progress={'stage':'LOT 인덱스 검증' if message.startswith('[INDEX]') else '호기 수집 및 검증','value':0,'max':0,'detail':message}
+                    self.dmt_progress={'stage':'LOT 인덱스 검증' if message.startswith('[INDEX]') else '호기 수집 및 검증',
+                                       'value':0,'max':0,'detail':f'{self.mode} · {message}'}
                     self.progress.emit(message)
                 parsed_by_path,collection_report=collect(paths,self.lookback_days,self.lot,self.mode,lambda:self._stop,native_progress,force=self.force_recollect,scope=scope)
-                if self._stop:return
+                self.check_stop()
                 strip_id_findings = collection_report.get('strip_id_findings', [])
                 for host in collection_report['hosts']:
                     path=Path(host['path']);txt_counts[path]=host.get('found',0)
@@ -112,8 +120,7 @@ class GatheringWorker(QThread):
                               'remote_reads':sum(h.get('found',0)-h.get('reused',0) for h in collection_report['hosts'])}
             else:
                 for index, path in enumerate(paths, start=1):
-                    if self._stop:
-                        break
+                    self.check_stop()
                     if not path.exists():
                         self.progress.emit(f"[SKIP] 경로 없음: {path}")
                         status.append({"path": str(path), "status": _("경로 없음"), "txt_files": 0, "matched_strips": 0})
@@ -142,8 +149,7 @@ class GatheringWorker(QThread):
 
                     parsed_for_path = []
                     for txt_file in txt_files:
-                        if self._stop:
-                            break
+                        self.check_stop()
                         findings = []
                         try:
                             parsed = parse_gather_file(txt_file, self.lot, search_stats, latest_only=True,
@@ -163,8 +169,7 @@ class GatheringWorker(QThread):
                     self.progress.emit(f"[CACHE] 메모리 재사용 {search_stats.get('memory_hits',0)} / 디스크 재사용 {search_stats.get('disk_hits',0)} / 새로 읽음 {search_stats.get('remote_reads',0)} / 기간 제외 {search_stats.get('old_skipped',0)}")
 
             for path in paths:
-                if self._stop:
-                    break
+                self.check_stop()
                 if path not in parsed_by_path:
                     continue
                 
@@ -173,6 +178,7 @@ class GatheringWorker(QThread):
                 replaced_before = replaced_strip_count
                 
                 for txt_file, candidate in parsed_by_path[path]:
+                    self.check_stop()
                     original_mtime = candidate.source_mtime
                     candidate.source_mtime, _basis = txt_timestamp(txt_file, self.lot, original_mtime)
                     if start_timestamp and candidate.source_mtime < start_timestamp:
@@ -213,6 +219,7 @@ class GatheringWorker(QThread):
             xout_counter: Counter[int] = Counter()
 
             for strip_id, item in merged.items():
+                self.check_stop()
                 if strip_id.upper() in self.excluded_strip_ids:
                     excluded_strip_count += 1
                     continue
@@ -242,11 +249,16 @@ class GatheringWorker(QThread):
                     "txt_list_entries": len(GATHER_TXT_LIST_CACHE),
                 },
             }
+            self.check_stop()
             self.finished.emit(final, output, summary)
         except OperationCancelled:
             self.progress.emit(_('수집 중지가 완료되었습니다.'))
+            self.cancelled.emit()
         except Exception:
-            self.failed.emit(traceback.format_exc())
+            if self._stop:
+                self.cancelled.emit()
+            else:
+                self.failed.emit(traceback.format_exc())
 
     def build_paths(self) -> list[Path]:
         actual_sub_path = self.base_path_template.replace("{model}", self.model).replace("{mode}", self.mode).strip().strip("\\")

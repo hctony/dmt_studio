@@ -73,10 +73,39 @@ class NetworkServer {
  acquire(s,waited){s.failed=false;this.leases.add(s);this.measurement.begin(s.id,s.nextContext||s.client.snapshot?.context||{},Date.now()-waited);}
  async admission(s){if(this.leases.has(s))return;if(s.queued)throw new Error('이미 대기 중입니다. / 已在排隊中。');const waited=Date.now();if(this.leases.size<this.config.concurrency){this.acquire(s,waited);return;}if(this.queue.length>=24)throw new Error('대기열이 가득 찼습니다. / 佇列已滿。');s.queued=true;await new Promise((resolve,reject)=>this.queue.push({s,resolve,reject,waited}));}
  cancelQueued(name){const i=this.queue.findIndex(e=>e.s.name===name);if(i<0)return false;const [entry]=this.queue.splice(i,1);entry.s.queued=false;entry.reject(new Error('대기 작업을 취소했습니다. / 已取消排隊工作。'));return true;}
- async invoke(s,method,args={}){if(s.queued&&method!=='gui.snapshot'&&method!=='dialog.reply')throw new Error('대기 중에는 입력을 변경할 수 없습니다. / 排隊時無法變更輸入。');
-  if(this.maintenance&&(method==='gui.action'||method.startsWith('workflow.'))){const error=new Error('TXT 정리 중입니다. 완료 후 다시 시도하세요. / 正在清理 TXT，請完成後重試。');error.status=409;throw error;}
-  const admitted=method==='gui.action'&&args.action==='click';if(admitted){const control=controls(s.client.snapshot?.root).find(w=>w.id===args.id);s.nextContext={...s.client.snapshot?.context,clientName:s.name,control:control?.text||''};if(control?.text==='중지'&&this.measurement.active.get(s.id))this.measurement.active.get(s.id).cancelled=true;await this.admission(s);}s.inFlight++;
-  try{const result=await s.client.call(method,args);if(admitted){const state=await s.client.call('gui.snapshot');s.client.snapshot=state;s.client.busy=!!state.busy;}return result;}catch(e){if(admitted)s.failed=true;this.diagnostics?.write('request-failed',{client:s.name,session:s.id,method,error:e.message,context:s.client.snapshot?.context,resources:s.client.lastResources});throw e;}finally{s.inFlight--;this.release(s);}
+ async invoke(s,method,args={}){
+  const stopping=method==='gui.action'&&args.action==='stop-task';
+  if(s.queued&&!stopping&&method!=='gui.snapshot'&&method!=='dialog.reply')throw new Error('대기 중에는 입력을 변경할 수 없습니다. / 排隊時無法變更輸入。');
+  if(this.maintenance&&!stopping&&(method==='gui.action'||method.startsWith('workflow.'))){const error=new Error('TXT 정리 중입니다. 완료 후 다시 시도하세요. / 正在清理 TXT，請完成後重試。');error.status=409;throw error;}
+  const admitted=method==='gui.action'&&args.action==='click';
+  if(admitted){
+   const control=controls(s.client.snapshot?.root).find(w=>w.id===args.id);
+   s.nextContext={...s.client.snapshot?.context,clientName:s.name,control:control?.text||''};
+   const measured=this.measurement.active.get(s.id);
+   if(control?.text==='중지'&&measured)measured.cancelled=true;
+   await this.admission(s);
+  }
+  s.inFlight++;
+  try{
+   const result=await s.client.call(method,args);
+   if(stopping&&result?.applied&&!result.background){
+    const measured=this.measurement.active.get(s.id);
+    if(measured)measured.cancelled=true;
+   }
+   if(admitted||stopping){
+    const state=await s.client.call('gui.snapshot');
+    s.client.snapshot=state;
+    s.client.busy=!!state.busy;
+   }
+   return result;
+  }catch(e){
+   if(admitted)s.failed=true;
+   this.diagnostics?.write('request-failed',{client:s.name,session:s.id,method,error:e.message,context:s.client.snapshot?.context,resources:s.client.lastResources});
+   throw e;
+  }finally{
+   s.inFlight--;
+   this.release(s);
+  }
  }
  async localCall(method,args){return this.invoke(this.localSession,method,args);}
  async fileRoots(s){

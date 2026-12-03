@@ -3,6 +3,8 @@
 #update-dialog{z-index:30}#update-dialog .modal{width:min(560px,95vw)}#update-restart{background:#2674c5;color:white}
 
 #task-progress{margin-bottom:16px;border-left:4px solid #2674c5}#task-progress[hidden]{display:none}#task-progress progress{height:16px;margin-top:10px;accent-color:#2674c5}#task-progress p{overflow-wrap:anywhere;color:#60758e}
+.task-progress-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+button.stop-work{background:#fff0e8;color:#943c26;white-space:nowrap}
 
 .image{cursor:zoom-in}.image-original{display:block;max-width:none;height:auto}
 

@@ -253,7 +253,7 @@ class XmlHistoryTab(QWidget):
         self.worker.finished.connect(self.download_finished)
         self.set_download_active(True)
         self.set_download_status(_('이미지 다운로드 중') + ' · ' + entry['lot'])
-        start_worker(self, self.worker)
+        start_worker(self, self.worker, stop_button=self.stop_download)
 
     def set_download_status(self, message):
         self.download_status.setText(message)

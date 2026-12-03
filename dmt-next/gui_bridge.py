@@ -122,28 +122,50 @@ class Controller(C.QObject):
             elif isinstance(w,W.QDateEdit): w.setDate(C.QDate.fromString(str(value),'yyyy-MM-dd'))
             else: w.setChecked(bool(value))
 
-    def task_progress(self):
-        tasks=[];seen=set()
+    def running_workers(self):
+        seen = set()
         for owner in [self.window, *self.window.findChildren(W.QWidget)]:
             for worker in [*vars(owner).values(), *getattr(owner, '_live_workers', ())]:
                 if not isinstance(worker,C.QThread) or not shiboken6.isValid(worker) or not worker.isRunning() or id(worker) in seen: continue
                 seen.add(id(worker))
-                if not hasattr(worker,'_dmt_started'):
-                    worker._dmt_started=time.monotonic()
-                task=dict(getattr(worker,'dmt_progress',{'stage':'작업 진행 중','value':0,'max':0,'detail':''}))
-                task['elapsed']=int(time.monotonic()-worker._dmt_started)
-                tasks.append(task)
+                yield worker
+
+    @staticmethod
+    def worker_stop_button(worker):
+        button = getattr(worker, '_dmt_stop_button', None)
+        if button is not None and shiboken6.isValid(button) and button._dmt_stop_task == worker._dmt_stop_task:
+            return button
+        return None
+
+    def task_progress(self):
+        tasks = []
+        now = time.monotonic()
+        for worker in self.running_workers():
+            if not hasattr(worker, '_dmt_started'):
+                worker._dmt_started = now
+            task = dict(getattr(worker, 'dmt_progress', {'stage': '작업 진행 중', 'value': 0, 'max': 0, 'detail': ''}))
+            task['elapsed'] = int(now - worker._dmt_started)
+            button = self.worker_stop_button(worker)
+            if button is not None:
+                task.update(stopTask=worker._dmt_stop_task, stopping=not button.isEnabled())
+            tasks.append(task)
         return tasks
 
+    def stop_task(self, task_id):
+        for worker in self.running_workers():
+            if getattr(worker, '_dmt_stop_task', None) != task_id:
+                continue
+            button = self.worker_stop_button(worker)
+            if button is not None and button.isEnabled():
+                button.click()
+                return {'applied': True, 'background': bool(getattr(worker, 'dmt_background', False))}
+            break
+        return {'applied': False, 'reason': 'task-stale'}
+
     def busy(self):
-        if self.open_dialogs():
-            return True
-        for owner in [self.window, *self.window.findChildren(W.QWidget)]:
-            for value in [*vars(owner).values(), *getattr(owner, '_live_workers', ())]:
-                if (isinstance(value, C.QThread) and shiboken6.isValid(value)
-                        and value.isRunning() and not getattr(value, 'dmt_background', False)):
-                    return True
-        return bool(self.waiters)
+        return bool(self.open_dialogs() or self.waiters) or any(
+            not getattr(worker, 'dmt_background', False) for worker in self.running_workers()
+        )
 
     @C.Slot()
     def shutdown(self):
@@ -183,7 +205,13 @@ class Controller(C.QObject):
         if isinstance(w,W.QLineEdit): return dict(d,type='input',value=w.text(),placeholder=w.placeholderText(),readonly=w.isReadOnly())
         if isinstance(w,W.QComboBox): return dict(d,type='select',value=w.currentText(),index=w.currentIndex(),items=[w.itemText(i) for i in range(w.count())],editable=w.isEditable(),literal=bool(w.property('dmt_literal_text')))
         if isinstance(w,W.QDateEdit): return dict(d,type='date',value=w.date().toString('yyyy-MM-dd'))
-        if isinstance(w,W.QAbstractButton): return dict(d,type='check' if isinstance(w,W.QCheckBox) else 'radio' if isinstance(w,W.QRadioButton) else 'button',text=w.text(),checked=w.isChecked())
+        if isinstance(w, W.QAbstractButton):
+            item = dict(d, type='check' if isinstance(w, W.QCheckBox) else 'radio' if isinstance(w, W.QRadioButton) else 'button',
+                        text=w.text(), checked=w.isChecked())
+            stop_task = getattr(w, '_dmt_stop_task', None)
+            if stop_task:
+                item['stopTask'] = stop_task
+            return item
         if isinstance(w,W.QLabel):
             pix=w.property('dmt_full_pixmap') or w.pixmap()
             if pix and not pix.isNull():
@@ -340,6 +368,8 @@ class Controller(C.QObject):
             elif method=='gui.models': result=self.model_profiles.status()
             elif method=='gui.import-models': result=self.model_profiles.import_data(a['data'])
             elif method=='gui.apply-model': result=self.model_profiles.apply(a['model'], a.get('gathering', False))
+            elif method == 'gui.action' and a.get('action') == 'stop-task':
+                result = self.stop_task(a.get('id', ''))
             elif method=='gui.action':
                 control_id = str(a['id'])
                 w = self.widgets.get(control_id)

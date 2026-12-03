@@ -181,13 +181,25 @@ class GatheringLegacyTab(QWidget):
         self.worker.progress.connect(self.log)
         self.worker.finished.connect(self.on_finished)
         self.worker.failed.connect(self.on_failed)
-        start_worker(self, self.worker)
+        self.worker.cancelled.connect(self.on_cancelled)
+        start_worker(self, self.worker, stop_button=self.btn_stop)
 
     def stop(self) -> None:
-        if self.worker:
+        if self.worker and self.worker.isRunning():
             self.worker.stop()
+            self.btn_stop.setEnabled(False)
+            self.log(_('작업 중지 중…'))
+
+    def on_cancelled(self) -> None:
+        self.btn_start.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.btn_export.setEnabled(False)
+        self.log(_('집계 작업을 중지했습니다.'))
 
     def on_finished(self, strips: list[GatherStrip], output: str, summary: dict) -> None:
+        if getattr(self.worker, '_stop', False):
+            self.on_cancelled()
+            return
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.btn_export.setEnabled(True)

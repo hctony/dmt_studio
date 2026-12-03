@@ -35,6 +35,25 @@ app.whenReady().then(async()=>{
   const translatedAlert = await win.webContents.executeJavaScript('t(' + JSON.stringify(stripAlert) + ')');
   if (!translatedAlert.includes(processSource) || !translatedAlert.includes('Strip ID 空白 2') ||
       !translatedAlert.includes('Strip ID 長度不一致')) throw new Error('Process TXT alert or original path is incorrect');
+  const progressStop = await win.webContents.executeJavaScript(`(() => {
+   const originalAction = action;
+   let invocation;
+   action = (...args) => { invocation = args; };
+   try {
+    const job = {stage:'현재 Trial 진행률',value:2,max:4,elapsed:1,stopTask:'smoke-job'};
+    renderProgress([job]);
+    const button = document.querySelector('#task-progress button');
+    if (button.disabled || button.textContent !== '停止工作') return false;
+    button.click();
+    renderProgress([{...job, stopping:true}]);
+    return invocation[0] === 'smoke-job' && invocation[1] === 'stop-task' &&
+           document.querySelector('#task-progress button').disabled;
+   } finally {
+    action = originalAction;
+    renderProgress(snapshot.tasks);
+   }
+  })()`);
+  if (!progressStop) throw new Error('The translated progress panel did not route or disable its stop button');
   await delay(200);
   fs.writeFileSync(path.join(__dirname,'smoke-user-data','history-zh.png'),(await win.webContents.capturePage()).toPNG());
   await win.webContents.executeJavaScript("document.getElementById('language').value='ko';document.getElementById('language').dispatchEvent(new Event('change'))");

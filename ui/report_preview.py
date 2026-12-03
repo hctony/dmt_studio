@@ -186,7 +186,7 @@ class ReportPreviewDialog(QDialog):
         self.worker.failed.connect(lambda message:self.failed_source(generation,message))
         self.worker.cancelled.connect(lambda:self.failed_source(generation,_('원본 조회 중지됨')))
         self.stop.setEnabled(True);self.status.setText(_('원본 조회 중…'))
-        start_worker(self,self.worker)
+        start_worker(self,self.worker,stop_button=self.stop)
 
     def apply_source(self,generation,result):
         if generation!=self._generation or self._closed:return

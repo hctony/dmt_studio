@@ -286,10 +286,15 @@ class BatchProgressDialog(QDialog):
         self.log_edit.setReadOnly(True)
         layout.addWidget(self.log_edit)
         
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.btn_stop = QPushButton(_("작업 중지"))
+        buttons.addWidget(self.btn_stop)
         self.btn_close = QPushButton(_("닫기"))
         self.btn_close.setEnabled(False)
         self.btn_close.clicked.connect(self.accept)
-        layout.addWidget(self.btn_close)
+        buttons.addWidget(self.btn_close)
+        layout.addLayout(buttons)
         
     def set_current_mode(self, idx: int, total: int, mode: str) -> None:
         self.lbl_status.setText(f"[{idx}/{total}] {mode} " + _("공정 집계 및 추출 진행 중..."))
@@ -299,8 +304,13 @@ class BatchProgressDialog(QDialog):
         self.log_edit.append(text)
         
     def finish(self, total: int) -> None:
-        self.lbl_status.setText(_("모든 공정 일괄 추출 완료!"))
         self.progress_bar.setValue(total)
+        self.end(_("모든 공정 일괄 추출 완료!"))
+
+    def end(self, message: str) -> None:
+        self.lbl_status.setText(message)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.hide()
         self.btn_close.setEnabled(True)
 
 
@@ -386,14 +396,29 @@ class GatheringModePage(QWidget):
         self.worker.progress.connect(self.log)
         self.worker.finished.connect(self.on_finished)
         self.worker.failed.connect(self.on_failed)
-        start_worker(self, self.worker)
+        self.worker.cancelled.connect(self.on_cancelled)
+        start_worker(self, self.worker, stop_button=self.btn_stop)
 
     def stop(self) -> None:
-        if self.worker:
+        if self.worker and self.worker.isRunning():
             self.worker.stop()
+            self.btn_stop.setEnabled(False)
+            self.log(_('작업 중지 중…'))
+
+    def on_cancelled(self) -> None:
+        self.btn_start.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.btn_export.setEnabled(False)
+        self.log(_('집계 작업을 중지했습니다.'))
 
     def on_finished(self, strips: list[GatherStrip], output: str, summary: dict) -> None:
+        if getattr(self.worker, '_stop', False):
+            self.on_cancelled()
+            return
         strips, output, summary = self.apply_duplicate_choices(strips, output, summary)
+        if getattr(self.worker, '_stop', False):
+            self.on_cancelled()
+            return
         if summary.get('duplicate_review_cancelled'):
             self.btn_start.setEnabled(True)
             self.btn_stop.setEnabled(False)
@@ -578,6 +603,7 @@ class GatheringTab(QWidget):
         super().__init__()
         self.lot_lookup_thread: Optional[ModelLotListThread] = None
         self.batch_strip_id_findings: list[dict] = []
+        self.batch_stopping = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -778,10 +804,12 @@ class GatheringTab(QWidget):
             from uuid import uuid4
             self.batch_export_suffix = datetime.now().strftime('_%Y%m%d-%H%M%S_') + uuid4().hex[:6]
         self.batch_current_idx = 0
+        self.batch_stopping = False
         self.batch_strip_id_findings.clear()
         self.btn_batch_export.setEnabled(False)
         
         self.batch_dialog = BatchProgressDialog(modes, self)
+        self.batch_dialog.btn_stop.clicked.connect(self.stop_batch)
         if automatic:
             self.batch_dialog.append_log(_('LOT 작업 폴더 자동 저장') + ': ' + out_dir)
         self.batch_dialog.show()
@@ -819,9 +847,27 @@ class GatheringTab(QWidget):
         self.batch_worker.progress.connect(self.batch_dialog.append_log)
         self.batch_worker.finished.connect(self._on_batch_finished)
         self.batch_worker.failed.connect(self._on_batch_failed)
-        start_worker(self, self.batch_worker)
+        self.batch_worker.cancelled.connect(self._on_batch_cancelled)
+        stop_button = self.batch_dialog.btn_stop
+        start_worker(self, self.batch_worker, stop_button=stop_button,
+                     stop_task=getattr(stop_button, '_dmt_stop_task', None))
+
+    def stop_batch(self) -> None:
+        if self.batch_stopping:
+            return
+        self.batch_stopping = True
+        self.batch_dialog.btn_stop.setEnabled(False)
+        self.batch_dialog.lbl_status.setText(_('작업 중지 중…'))
+        self.batch_worker.stop()
+
+    def _on_batch_cancelled(self) -> None:
+        self.batch_dialog.end(_('공정 일괄 추출을 중지했습니다.'))
+        self.btn_batch_export.setEnabled(True)
         
     def _on_batch_finished(self, strips: list, output: str, summary: dict) -> None:
+        if self.batch_stopping:
+            self._on_batch_cancelled()
+            return
         mode = self.batch_modes[self.batch_current_idx]
         collection = summary.get('collection') or {}
         incomplete = bool(collection) and not collection.get('complete')
@@ -829,8 +875,11 @@ class GatheringTab(QWidget):
             if page.mode == mode and not incomplete:
                 strips, output, summary = page.apply_duplicate_choices(strips, output, summary)
                 break
+        if self.batch_stopping:
+            self._on_batch_cancelled()
+            return
         if summary.get('duplicate_review_cancelled'):
-            self.batch_dialog.append_log(_("중복 검수가 취소되어 결과를 저장하지 않았습니다."))
+            self.batch_dialog.end(_("중복 검수가 취소되어 결과를 저장하지 않았습니다."))
             self.btn_batch_export.setEnabled(True)
             return
         context = self.batch_run_context
@@ -845,7 +894,6 @@ class GatheringTab(QWidget):
             self._on_batch_failed(
                 _('수집 미완료 — 임시 결과만 보관하고 일괄 추출을 중단했습니다.') + '\n\n' + report
             )
-            self.batch_dialog.btn_close.setEnabled(True)
             return
         findings = summary.get('strip_id_findings', [])
         if findings:
@@ -864,7 +912,6 @@ class GatheringTab(QWidget):
                     if download.resolve() != out_file.resolve():
                         write_export(download, output, context['source_history'], collection.get('receipt'))
         except OSError as error:
-            self.batch_dialog.btn_close.setEnabled(True)
             self._on_batch_failed(str(error))
             return
         if not getattr(self.batch_worker, '_stop', False):
@@ -877,8 +924,12 @@ class GatheringTab(QWidget):
         self._run_next_batch()
         
     def _on_batch_failed(self, msg: str) -> None:
+        if self.batch_stopping:
+            self._on_batch_cancelled()
+            return
         mode = self.batch_modes[self.batch_current_idx]
         self.batch_dialog.append_log(f"❌ {mode} 공정 추출 실패:\n{msg}\n")
+        self.batch_dialog.end(_("일괄 추출 오류"))
         if self.batch_strip_id_findings:
             msg += '\n\n' + _(STRIP_ID_WARNING) + '\n' + format_strip_id_findings(self.batch_strip_id_findings)
         QMessageBox.critical(self, _("일괄 추출 오류"), f"{mode} 추출 중 오류 발생:\n{msg}")

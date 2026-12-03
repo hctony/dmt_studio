@@ -96,13 +96,16 @@ class GuiTests(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(2))
                 self.assertFalse(self.c.snapshot()['busy'])
-                self.assertEqual(self.c.task_progress()[0]['stage'], '3% 이상 불량 이미지 다운로드')
+                task = self.c.task_progress()[0]
+                self.assertEqual(task['stage'], '3% 이상 불량 이미지 다운로드')
                 self.action(self.c.window.centralWidget(), 'tab', 6)
                 self.action(self.tab(6).model_in, 'input', 'OTHER-MODEL')
                 self.assertEqual(self.tab(6).model_in.text(), 'OTHER-MODEL')
-                self.tab(11)
-                self.action(history.stop_download, 'click')
+                self.assertFalse(history.stop_download.isVisible())
+                result = self.c.stop_task(task['stopTask'])
+                self.assertEqual(result, {'applied': True, 'background': True})
                 self.assertTrue(history.worker.wait(3000))
+                self.assertFalse(self.c.stop_task(task['stopTask'])['applied'])
                 self.assertEqual(xml_followup.read_job(identity)['status'], 'pending_images')
                 self.assertFalse(self.c.busy())
             finally:
@@ -1153,26 +1156,110 @@ class GuiTests(unittest.TestCase):
             self.action(yield_tab.btn_calc, 'click')
             self.assertTrue(any(data.get('title')=='허용수 입력 필요' for kind,data in self.dialogs if kind=='message'))
 
+    def test_batch_progress_stops_current_process_and_keeps_completed_export(self):
+        from threading import Event
+        from core.gather import parse_gather_file
+        from workers.gather_workers import GatheringWorker
+
+        inputs = self.root / 'inputs'
+        output = self.root / 'outputs'
+        output.mkdir()
+        for mode in ('VRS', 'FVI', 'IVS'):
+            station = inputs / mode
+            station.mkdir(parents=True)
+            (station / 'result.txt').write_text('0,RXSTOP-,RXSTOP-01\nRXSTOP-,RXSTOP-01,EOS\n', encoding='utf-8')
+        entered = {mode: Event() for mode in ('VRS', 'FVI')}
+        released = {mode: Event() for mode in entered}
+        started = []
+
+        def source_paths(worker):
+            return [inputs / worker.mode]
+
+        def parse(path, *args, **kwargs):
+            mode = path.parent.name
+            started.append(mode)
+            if mode in entered:
+                entered[mode].set()
+                released[mode].wait(5)
+            return parse_gather_file(path, *args, **kwargs)
+
+        def wait_for(predicate):
+            deadline = time.monotonic() + 5
+            while not predicate() and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(.01)
+            self.assertTrue(predicate())
+
+        tab = self.tab(3)
+        for check in (tab.chk_vrs, tab.chk_fvi, tab.chk_ivs):
+            check.setChecked(True)
+        tab.model_in.setText('MODEL')
+        tab.lot_in.setText('RXSTOP-')
+        for field in (tab.skipdata_in, tab.ski_in, tab.exclude_json_in):
+            field.clear()
+        tab.x_count_in.setText('2')
+        tab.y_count_in.setText('2')
+        tab.allowance_in.clear()
+        self.answers['directory'] = str(output)
+        with (
+            patch('core.utils.find_batch_lot_folder', return_value=''),
+            patch('core.collection.enabled', return_value=False),
+            patch('core.yield_handoff.DATA_DIR', self.root),
+            patch('workers.gather_workers.find_parent_gather_hits', return_value=[]),
+            patch('workers.gather_workers.parse_gather_file', side_effect=parse),
+            patch.object(GatheringWorker, 'build_paths', source_paths),
+        ):
+            self.action(tab.btn_batch_export, 'click')
+            try:
+                wait_for(entered['VRS'].is_set)
+                modal = tab.batch_dialog
+                self.assertTrue(modal.btn_stop.isVisible())
+                stop_task = self.c.widget(modal.btn_stop)['stopTask']
+                released['VRS'].set()
+                wait_for(entered['FVI'].is_set)
+                self.assertEqual(self.c.widget(modal.btn_stop)['stopTask'], stop_task)
+                self.c.handle({'id': 101, 'method': 'gui.action', 'args': {'id': stop_task, 'action': 'stop-task'}})
+                self.assertTrue(next(e['result']['applied'] for e in self.events if e.get('id') == 101))
+                self.assertFalse(modal.btn_stop.isEnabled())
+                self.assertFalse(modal.btn_close.isEnabled())
+                self.assertTrue(any(task.get('stopTask') == stop_task and task['stopping']
+                                    for task in self.c.task_progress()))
+                self.assertFalse(self.c.stop_task(stop_task)['applied'])
+                released['FVI'].set()
+                wait_for(modal.btn_close.isEnabled)
+                self.assertTrue(tab.btn_batch_export.isEnabled())
+                self.assertEqual(modal.lbl_status.text(), '공정 일괄 추출을 중지했습니다.')
+                self.assertEqual(started, ['VRS', 'FVI'])
+                self.assertEqual([path.name for path in output.glob('*.txt')], ['Gather_VRS_RXSTOP-.txt'])
+                self.assertFalse(self.c.stop_task(stop_task)['applied'])
+                self.action(modal.btn_close, 'click')
+            finally:
+                tab.batch_worker.stop()
+                for release in released.values():
+                    release.set()
+                tab.batch_worker.wait(5000)
+                tab.batch_dialog.close()
+
     def test_batch_error_displays_incomplete_host_and_keeps_only_draft(self):
-        from types import SimpleNamespace
+        from ui.tabs.gathering_tab import BatchProgressDialog
         tab = self.tab(3)
         tab.batch_modes = ['IVS']
         tab.batch_current_idx = 0
         tab.batch_run_context = {'model': 'MODEL', 'lot': 'RX-'}
         tab.batch_out_dir = self.root
-        log = []
-        close = W.QPushButton()
-        tab.batch_dialog = SimpleNamespace(append_log=log.append, btn_close=close)
+        tab.batch_dialog = BatchProgressDialog(['IVS'], tab)
         collection = {'mode': 'IVS', 'complete': False, 'receipt': {'id': 'fixture'}, 'hosts': [
             {'path': 'offline-share', 'state': 'incomplete', 'errors': ['access denied']},
             {'path': 'online-share', 'state': 'complete', 'matched_strips': 0},
         ]}
         with patch('core.yield_handoff.remember') as remember:
             tab._on_batch_finished([], '', {'collection': collection})
+        log = tab.batch_dialog.log_edit.toPlainText()
         self.assertTrue(remember.called)
-        self.assertIn('offline-share', log[0])
+        self.assertIn('offline-share', log)
         self.assertIn('access denied', self.dialogs[-1][1]['text'])
-        self.assertNotIn('online-share', log[0])
+        self.assertNotIn('online-share', log)
+        self.assertTrue(tab.batch_dialog.btn_close.isEnabled())
         self.assertFalse(list(self.root.glob('Gather_*')))
 
     def test_gathering_geometry_follows_model_and_survives_yield_save(self):

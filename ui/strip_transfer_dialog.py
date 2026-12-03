@@ -95,9 +95,15 @@ class StripTransferDialog(QDialog):
                                                _('D열 게더링 시간'), _('E열 게더링 시간')])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         layout.addWidget(self.table)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.stop = QPushButton(_('작업 중지'))
+        self.stop.clicked.connect(self.stop_compare)
+        buttons.addWidget(self.stop)
         close = QPushButton(_('닫기'))
         close.clicked.connect(self.reject)
-        layout.addWidget(close)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
         self.show_snapshot()
 
     def show_snapshot(self):
@@ -117,6 +123,8 @@ class StripTransferDialog(QDialog):
         self.open_xlsx.setEnabled(self.snapshot is not None and not running)
         self.sheet.setEnabled(self.sheet.count() > 0 and not running)
         self.recheck.setEnabled(bool(self.xlsx_path) and self.snapshot is not None and not running)
+        self.stop.setEnabled(running)
+        self.stop.setVisible(running)
 
     def load_strip_ids(self):
         path, _ext = QFileDialog.getOpenFileName(self, _('수율 결과 JSON 불러오기'), '', 'JSON (*.json)')
@@ -167,18 +175,29 @@ class StripTransferDialog(QDialog):
         self.worker.compared.connect(self.show_result)
         self.worker.failed.connect(self.show_failure)
         self.worker.finished.connect(self.finish_compare)
-        start_worker(self, self.worker)
+        start_worker(self, self.worker, stop_button=self.stop)
+
+    def stop_compare(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel.set()
+            self.stop.setEnabled(False)
+            self.result_status.setText(_('작업 중지 중…'))
 
     @Slot(str)
     def show_failure(self, error):
-        self.result_status.setText(_('전송 검증 실패') + ' · ' + error)
+        if not self.worker.cancel.is_set():
+            self.result_status.setText(_('전송 검증 실패') + ' · ' + error)
 
     @Slot()
     def finish_compare(self):
+        if self.worker.cancel.is_set():
+            self.result_status.setText(_('엑셀 비교를 중지했습니다.'))
         self.set_running(False)
 
     @Slot(dict)
     def show_result(self, result):
+        if self.worker.cancel.is_set():
+            return
         self.sheet.blockSignals(True)
         self.sheet.clear()
         self.sheet.addItems(result['sheets'])
@@ -196,6 +215,5 @@ class StripTransferDialog(QDialog):
                 self.table.setItem(index, column, QTableWidgetItem(value))
 
     def reject(self):
-        if self.worker and self.worker.isRunning():
-            self.worker.cancel.set()
+        self.stop_compare()
         super().reject()
