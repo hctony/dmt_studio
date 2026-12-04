@@ -58,7 +58,7 @@ class XmlFollowupTests(unittest.TestCase):
                 book.save(path)
 
             original = path.read_bytes()
-            result = strip_transfer.compare_xlsx(path, snapshot)
+            result = strip_transfer.compare_workbook(path, snapshot)
             self.assertEqual(result['sheet'], 'Gathering')
             self.assertEqual(result['sheets'], ['Index', 'Gathering'])
             self.assertEqual((result['matched'], result['missing_a'], result['blank_time']), (2, 1, 4))
@@ -70,7 +70,29 @@ class XmlFollowupTests(unittest.TestCase):
                 ('RX-0006', 'blank_e', '7', '09:00', ''),
                 ('RX-0006', 'blank_d', '8', '', '09:15'),
             ])
-            self.assertEqual(strip_transfer.compare_xlsx(path, snapshot, 'Index')['missing_a'], 7)
+            self.assertEqual(strip_transfer.compare_workbook(path, snapshot, 'Index')['missing_a'], 7)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_strip_transfer_reads_legacy_xls_times_and_short_rows(self):
+        fixture = Path(__file__).with_name('fixtures') / 'strip-transfer.xls'
+        snapshot = strip_transfer.strip_list('MODEL', 'TEST-', [f'TEST-{i:02d}' for i in range(1, 6)])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'Gathering.XLS'
+            original = fixture.read_bytes()
+            path.write_bytes(original)
+            result = strip_transfer.compare_workbook(path, snapshot)
+            self.assertEqual(result['sheets'], ['Gathering', 'IDs only'])
+            self.assertEqual(result['sheet'], 'Gathering')
+            self.assertEqual((result['matched'], result['missing_a'], result['blank_time']), (1, 1, 3))
+            self.assertEqual(result['rows'], [
+                ('TEST-02', 'blank_e', '3', '2026-01-02 08:30:00', ''),
+                ('TEST-03', 'blank_d', '4', '', '08:45:00'),
+                ('TEST-04', 'blank_de', '5', '', ''),
+                ('TEST-05', 'missing_a', '', '', ''),
+            ])
+            ids_only = strip_transfer.compare_workbook(path, snapshot, 'IDs only')
+            self.assertEqual(ids_only['rows'][0], ('TEST-01', 'blank_de', '1', '', ''))
+            self.assertEqual(ids_only['missing_a'], 4)
             self.assertEqual(path.read_bytes(), original)
 
     def test_txt_only_population_and_high_rate_filter(self):

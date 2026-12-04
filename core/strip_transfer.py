@@ -1,8 +1,9 @@
 """Compare the Strip IDs saved for a yield report against its transfer workbook."""
 
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
+from io import StringIO
 import json
 from pathlib import Path, PureWindowsPath
 
@@ -90,27 +91,68 @@ def _display(value):
     return value.isoformat(sep=' ') if isinstance(value, datetime) else str(value)
 
 
-def compare_xlsx(path, snapshot, sheet_name='', should_stop=None):
+def _select_sheet(sheets, name, active=''):
+    if not sheets:
+        raise ValueError(_('엑셀 파일에 비교할 워크시트가 없습니다.'))
+    selected = name or (active if active in sheets else sheets[0])
+    if selected not in sheets:
+        raise ValueError(_('선택한 워크시트를 찾을 수 없습니다.'))
+    return selected
+
+
+def _xls_rows(sheet, datemode):
+    from xlrd import XL_CELL_DATE, XL_CELL_ERROR, error_text_from_code, xldate_as_datetime
+
+    def value(cell):
+        if cell.ctype == XL_CELL_DATE:
+            try:
+                stamp = xldate_as_datetime(cell.value, datemode)
+            except (OverflowError, ValueError):
+                return cell.value
+            return stamp.time() if 0 <= cell.value < 1 else stamp
+        if cell.ctype == XL_CELL_ERROR:
+            return error_text_from_code.get(cell.value, '#VALUE!')
+        return cell.value
+
+    for index in range(sheet.nrows):
+        cells = sheet.row_slice(index, end_colx=5)
+        yield tuple(value(cells[col]) if col < len(cells) else None for col in (0, 3, 4))
+
+
+@contextmanager
+def _workbook_rows(path, sheet_name):
+    if Path(path).suffix.lower() == '.xls':
+        from xlrd import open_workbook
+
+        # Keep reader diagnostics out of the GUI backend's JSON stream.
+        with open_workbook(str(path), on_demand=True, ragged_rows=True, logfile=StringIO()) as book:
+            sheets = book.sheet_names()
+            selected = _select_sheet(sheets, sheet_name)
+            yield sheets, selected, _xls_rows(book.sheet_by_name(selected), book.datemode)
+        return
+
     from openpyxl import load_workbook
 
-    local_allowed(path)
-    aliases = _strip_keys(snapshot['lot_id'], snapshot['strip_ids'])
-    matches = defaultdict(list)
     with closing(load_workbook(path, read_only=True, data_only=True, keep_links=False)) as book:
         sheets = [sheet.title for sheet in book.worksheets]
-        if not sheets:
-            raise ValueError(_('엑셀 파일에 비교할 워크시트가 없습니다.'))
-        active = getattr(book.active, 'title', '')
-        selected = sheet_name or (active if active in sheets else sheets[0])
-        if selected not in sheets:
-            raise ValueError(_('선택한 워크시트를 찾을 수 없습니다.'))
+        selected = _select_sheet(sheets, sheet_name, getattr(book.active, 'title', ''))
         sheet = book[selected]
         sheet.reset_dimensions()
-        for number, values in enumerate(sheet.iter_rows(min_col=1, max_col=5, values_only=True), 1):
+        cells = sheet.iter_rows(min_col=1, max_col=5, values_only=True)
+        yield sheets, selected, ((row[0], row[3], row[4]) for row in cells)
+
+
+def compare_workbook(path, snapshot, sheet_name='', should_stop=None):
+    local_allowed(path)
+    check_cancelled(should_stop)
+    aliases = _strip_keys(snapshot['lot_id'], snapshot['strip_ids'])
+    matches = defaultdict(list)
+    with _workbook_rows(path, sheet_name) as (sheets, selected, cells):
+        for number, (identifier, d, e) in enumerate(cells, 1):
             check_cancelled(should_stop)
-            strip = aliases.get(_key(values[0]))
+            strip = aliases.get(_key(identifier))
             if strip:
-                matches[strip].append((number, values[3], values[4]))
+                matches[strip].append((number, d, e))
 
     rows = []
     matched = missing = blank_time = 0

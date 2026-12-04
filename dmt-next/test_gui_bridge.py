@@ -209,7 +209,7 @@ class GuiTests(unittest.TestCase):
                 complete.append(['NEWEST-01', None, None, '2026-12-01 15:00', '2026-12-01 15:05'])
                 book.save(workbook)
             self.answers['file'] = str(workbook)
-            self.action(transfer.open_xlsx, 'click')
+            self.action(transfer.open_workbook, 'click')
             self.assertTrue(transfer.worker.wait(5000))
             self.app.processEvents()
             self.assertIn('D·E 중 공백 있음 1', transfer.result_status.text())
@@ -237,25 +237,38 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(history.strip_transfer_dialog.snapshot['strip_ids'], ['OLD-01', 'OLD-02'])
             history.strip_transfer_dialog.reject()
 
-            image = xml_followup.store_job('MODEL', 'IMAGE-', {'kind': xml_followup.TOP_IMAGE_JOB, 'ranking': []},
+            image = xml_followup.store_job('MODEL', 'TEST-', {'kind': xml_followup.TOP_IMAGE_JOB, 'ranking': []},
                                            'pending_images')
             history.refresh()
             row = next(i for i, entry in enumerate(history.entries) if entry['id'] == image)
             self.action(history.table, 'table', row=row)
             self.action(history.strip_transfer, 'click')
             transfer = history.strip_transfer_dialog
-            self.assertFalse(transfer.open_xlsx.isEnabled())
+            self.assertFalse(transfer.open_workbook.isEnabled())
             summary = self.root / 'old-yield.json'
             payload = {'schema': 'dmt-studio-yield-summary-v1', 'summary': {
-                'lot_id': 'IMAGE-', 'total_strips': 1, 'report_trace': {'selected_strip_ids': ['IMAGE-01']}}}
+                'lot_id': 'TEST-', 'total_strips': 3,
+                'report_trace': {'selected_strip_ids': ['TEST-01', 'TEST-02', 'TEST-05']}}}
             summary.write_text(json.dumps(payload), encoding='utf-8')
             self.answers['file'] = str(summary)
             self.action(transfer.load_json, 'click')
-            self.assertTrue(transfer.open_xlsx.isEnabled())
+            self.assertTrue(transfer.open_workbook.isEnabled())
             output = self.root / 'strip-id.json'
             self.answers['save'] = str(output)
             self.action(transfer.save_json, 'click')
-            self.assertEqual(json.loads(output.read_text(encoding='utf-8'))['strip_ids'], ['IMAGE-01'])
+            self.assertEqual(json.loads(output.read_text(encoding='utf-8'))['strip_ids'],
+                             ['TEST-01', 'TEST-02', 'TEST-05'])
+
+            workbook = Path(__file__).with_name('fixtures') / 'strip-transfer.xls'
+            self.answers['file'] = str(workbook)
+            self.action(transfer.open_workbook, 'click')
+            picker = next(data for kind, data in reversed(self.dialogs) if kind == 'file')
+            self.assertEqual(picker['filter'], 'Excel (*.xlsx *.xls)')
+            self.assertTrue(transfer.worker.wait(5000))
+            self.app.processEvents()
+            self.assertIn('D·E 시간 확인 1', transfer.result_status.text())
+            self.assertEqual([transfer.table.item(i, 1).text() for i in range(transfer.table.rowCount())],
+                             ['E열 공백', 'A열에서 찾을 수 없음'])
             transfer.reject()
 
     def test_prior_top_lookup_translation_error_becomes_retryable(self):

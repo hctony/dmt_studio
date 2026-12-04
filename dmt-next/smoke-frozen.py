@@ -1,7 +1,9 @@
 """Exercise the bundled backend protocol after packaging, without source imports."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import sys
@@ -43,7 +45,21 @@ with tempfile.TemporaryDirectory() as data:
     xml=fixture/'original.xml';xml.write_text('<Root barcode="TEST-01"><Unit><P0 unit_idx="0" ivs_1="1111"/></Unit></Root>')
     ivs=fixture/'ivs.json';ivs.write_text(json.dumps({'schema':'dmt-studio-ivs-v1','lot_id':'TEST-','model':'M','records':[{'strip_id':'TEST-01','machine':'A','model':'M','lot':'TEST-','trial':'T','strip_folder':'1','container':'Unit','face':'T','unit_idx':'0','img_merge_idx':'0','ivs_1':'1111','code_main':'1111','code_sub':'','def_side':'F','strip_pt_x':1,'strip_pt_y':1,'img_pt_x':0,'img_pt_y':0,'source_xml':str(xml),'images':[]}]}))
     sample_payload=json.loads(ivs.read_text());sample_payload['records']=[{**sample_payload['records'][0],'unit_idx':str(i)} for i in range(31)];ivs.write_text(json.dumps(sample_payload))
-    process=subprocess.Popen([str(backend),'--gui'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf8',env=dict(os.environ,DMT_DATA_DIR=data,QT_QPA_PLATFORM='offscreen'),cwd=data)
+    history = fixture / 'xml-followup'
+    history.mkdir()
+    with closing(sqlite3.connect(history / 'history.sqlite')) as db, db:
+        db.execute('''CREATE TABLE jobs (
+            id TEXT PRIMARY KEY, model TEXT, lot TEXT, created REAL, updated REAL,
+            status TEXT, baseline TEXT, details TEXT, xml TEXT
+        )''')
+        baseline = {'kind': 'report-strips-v1', 'model': 'M', 'lot_id': 'TEST-',
+                    'strip_ids': ['TEST-01', 'TEST-02', 'TEST-05'], 'strip_count': 3,
+                    'total_units': 12, 'report_file': 'TEST.xlsx'}
+        stamp = time.time()
+        db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)',
+                   ('packaged-xls', 'M', 'TEST-', stamp, stamp, 'report_saved', json.dumps(baseline), '{}', ''))
+    env = dict(os.environ, DMT_DATA_DIR=data, DMT_CACHE_DIR=str(fixture / 'cache'), QT_QPA_PLATFORM='offscreen')
+    process=subprocess.Popen([str(backend),'--gui'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf8',env=env,cwd=data)
     output=queue.Queue()
     def read_output():
         for line in process.stdout:output.put(line)
@@ -103,6 +119,26 @@ with tempfile.TemporaryDirectory() as data:
         assert any(w['type']=='label' and w['text']=='31' for w in walk(dialog['content']))
         rpc('gui.action',id=dialog['id'],action='reject')
         print('Packaged backend: full image count, ten representatives and range dialog OK')
+        rpc('gui.action', id=state['root']['id'], action='tab', value=11)
+        history_view = rpc('gui.snapshot')
+        verify = next(w for w in walk(history_view['root']) if w.get('text') == '성적서 Strip ID 전송 검증')
+        rpc('gui.action', id=verify['id'], action='click')
+        modal, = rpc('gui.snapshot')['dialogs']
+        picker = next(w for w in walk(modal['content']) if w.get('text') == '게더링 이력 엑셀 선택')
+        xls = root / 'fixtures' / 'strip-transfer.xls'
+        rpc('gui.action', id=picker['id'], action='click', on_dialog=lambda d: str(xls))
+        result = []
+        for attempt in range(100):
+            modal, = rpc('gui.snapshot')['dialogs']
+            result = walk(modal['content'])
+            if any(w['type'] == 'table' and w['total'] == 2 for w in result):
+                break
+            time.sleep(.05)
+        table = next(w for w in result if w['type'] == 'table')
+        assert table['rows'] == [['TEST-02', 'E열 공백', '3', '2026-01-02 08:30:00', ''],
+                                 ['TEST-05', 'A열에서 찾을 수 없음', '', '', '']], result
+        rpc('gui.action', id=modal['id'], action='reject')
+        print('Packaged backend: legacy XLS comparison and gathering times OK')
     finally:
         process.stdin.close()
         try:process.wait(timeout=10)

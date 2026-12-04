@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from core.cancellation import OperationCancelled
 from core.i18n import _
-from core.strip_transfer import compare_xlsx, read_strip_list
+from core.strip_transfer import compare_workbook, read_strip_list
 from core.utils import sanitize_filename
 from core.yield_handoff import _write
 from ui.worker_lifetime import start_worker
@@ -39,7 +39,7 @@ class StripTransferWorker(QThread):
 
     def run(self):
         try:
-            result = compare_xlsx(self.path, self.snapshot, self.sheet, self.cancel.is_set)
+            result = compare_workbook(self.path, self.snapshot, self.sheet, self.cancel.is_set)
         except OperationCancelled:
             return
         except Exception as error:
@@ -57,7 +57,7 @@ class StripTransferDialog(QDialog):
         self.model = model
         self.lot = lot
         self.snapshot = snapshot
-        self.xlsx_path = ''
+        self.workbook_path = ''
         self.worker = None
 
         layout = QVBoxLayout(self)
@@ -70,9 +70,9 @@ class StripTransferDialog(QDialog):
         self.load_json.clicked.connect(self.load_strip_ids)
         self.save_json = QPushButton(_('성적서 Strip ID JSON 저장'))
         self.save_json.clicked.connect(self.save_strip_ids)
-        self.open_xlsx = QPushButton(_('게더링 이력 XLSX 선택'))
-        self.open_xlsx.clicked.connect(self.choose_workbook)
-        for button in (self.load_json, self.save_json, self.open_xlsx):
+        self.open_workbook = QPushButton(_('게더링 이력 엑셀 선택'))
+        self.open_workbook.clicked.connect(self.choose_workbook)
+        for button in (self.load_json, self.save_json, self.open_workbook):
             actions.addWidget(button)
         layout.addLayout(actions)
 
@@ -120,9 +120,9 @@ class StripTransferDialog(QDialog):
     def set_running(self, running):
         self.load_json.setEnabled(not running)
         self.save_json.setEnabled(self.snapshot is not None and not running)
-        self.open_xlsx.setEnabled(self.snapshot is not None and not running)
+        self.open_workbook.setEnabled(self.snapshot is not None and not running)
         self.sheet.setEnabled(self.sheet.count() > 0 and not running)
-        self.recheck.setEnabled(bool(self.xlsx_path) and self.snapshot is not None and not running)
+        self.recheck.setEnabled(bool(self.workbook_path) and self.snapshot is not None and not running)
         self.stop.setEnabled(running)
         self.stop.setVisible(running)
 
@@ -139,7 +139,7 @@ class StripTransferDialog(QDialog):
         self.table.setRowCount(0)
         self.result_status.clear()
         self.show_snapshot()
-        if self.xlsx_path:
+        if self.workbook_path:
             self.compare(self.sheet.currentText())
 
     def save_strip_ids(self):
@@ -157,21 +157,23 @@ class StripTransferDialog(QDialog):
             QMessageBox.warning(self, self.windowTitle(), str(error))
 
     def choose_workbook(self):
-        path, _ext = QFileDialog.getOpenFileName(self, _('게더링 이력 XLSX 선택'), self.xlsx_path, 'Excel (*.xlsx)')
+        path, _ext = QFileDialog.getOpenFileName(
+            self, _('게더링 이력 엑셀 선택'), self.workbook_path, 'Excel (*.xlsx *.xls)',
+        )
         if path:
-            self.xlsx_path = path
+            self.workbook_path = path
             self.sheet.blockSignals(True)
             self.sheet.clear()
             self.sheet.blockSignals(False)
             self.compare()
 
     def compare(self, sheet=''):
-        if not self.xlsx_path or self.snapshot is None or (self.worker and self.worker.isRunning()):
+        if not self.workbook_path or self.snapshot is None or (self.worker and self.worker.isRunning()):
             return
         self.set_running(True)
         self.table.setRowCount(0)
         self.result_status.setText(_('엑셀의 A·D·E열 비교 중'))
-        self.worker = StripTransferWorker(self.xlsx_path, self.snapshot, sheet)
+        self.worker = StripTransferWorker(self.workbook_path, self.snapshot, sheet)
         self.worker.compared.connect(self.show_result)
         self.worker.failed.connect(self.show_failure)
         self.worker.finished.connect(self.finish_compare)
@@ -204,7 +206,7 @@ class StripTransferDialog(QDialog):
         self.sheet.setCurrentText(result['sheet'])
         self.sheet.blockSignals(False)
         self.result_status.setText(
-            f"{Path(self.xlsx_path).name} · {result['sheet']}\n"
+            f"{Path(self.workbook_path).name} · {result['sheet']}\n"
             f"{_('D·E 시간 확인')} {result['matched']:,} · "
             f"{_('A열에서 찾을 수 없음')} {result['missing_a']:,} · "
             f"{_('D·E 중 공백 있음')} {result['blank_time']:,}"
