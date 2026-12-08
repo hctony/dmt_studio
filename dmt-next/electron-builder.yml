@@ -5,6 +5,8 @@ directories:
 files:
   - desktop.js
   - desktop-preload.js
+  - client-preload.js
+  - bug-reports.js
   - gui-client.js
   - updater.js
   - lifecycle.js
@@ -22,6 +24,7 @@ files:
   - ui/backend-recovery.js
   - ui/network-panel.js
   - ui/txt-cleanup-panel.js
+  - ui/bug-report.js
   - ui/remote-client.js
   - ui/studio.css
   - ui/translations.js

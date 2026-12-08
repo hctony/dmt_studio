@@ -44,7 +44,7 @@ from core.models import GatherStrip
 from core.utils import infer_lot_id_from_values, parse_excluded_strip_ids
 from ui.common_widgets import start_line_edit_lot_lookup
 from ui.settings_helper import restore_line_edit, save_line_edit
-from workers.gather_workers import GatheringWorker
+from workers.gather_workers import GATHERING_DEFAULTS, GatheringWorker, gathering_path_settings, validate_ami_path
 from workers.ivs_workers import ImageLoaderThread, StripDefectSearchThread
 from workers.strip_workers import ModelLotListThread
 
@@ -326,30 +326,25 @@ class GatheringModePage(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        config = QGroupBox(f"{self.mode} 경로 설정")
+        config = QGroupBox(_(f"{self.mode} 경로 설정"))
         form = QFormLayout(config)
-        if self.mode == "VRS":
-            default_ip = "121-130"
-        elif self.mode == "FVI":
-            default_ip = "101-110"
+        saved_ip, saved_path = gathering_path_settings(self.mode)
+        if self.mode == "AMI":
+            vrs_ip = self.parent_tab.process_pages["VRS"].ip_in
+            self.shared_ip = QLabel(vrs_ip.text())
+            vrs_ip.textChanged.connect(self.shared_ip.setText)
+            form.addRow(_("대상 IP (VRS 설정 공유)"), self.shared_ip)
         else:
-            default_ip = "108"
-        if self.mode == "VRS":
-            default_path = "VRSData\\ResultData\\BDM_KINSUS\\BDM_Backup"
-        elif self.mode == "FVI":
-            default_path = "bdm_fkinsus\\BDM_Backup"
-        else:
-            default_path = "bdm_kinsus\\BDM_BACKUP"
-        self.ip_in = QLineEdit(default_ip)
-        self.path_in = QLineEdit(default_path)
-        restore_line_edit(self.ip_in, f"gathering/{self.mode}/ip", default_ip)
-        restore_line_edit(self.path_in, f"gathering/{self.mode}/path", default_path)
-        form.addRow(_("대상 IP"), self.ip_in)
+            self.ip_in = QLineEdit(saved_ip)
+            self.ip_in.editingFinished.connect(self.save_paths)
+            form.addRow(_("대상 IP"), self.ip_in)
+        self.path_in = QLineEdit(saved_path)
+        self.path_in.editingFinished.connect(self.save_paths)
         form.addRow(_("검색 베이스 경로"), self.path_in)
         layout.addWidget(config)
 
         buttons = QHBoxLayout()
-        self.btn_start = QPushButton(f"{self.mode} 집계 시작")
+        self.btn_start = QPushButton(_(f"{self.mode} 집계 시작"))
         self.btn_stop = QPushButton(_("중지"))
         self.btn_export = QPushButton(_("TXT 내보내기"))
         self.btn_stop.setEnabled(False)
@@ -376,14 +371,33 @@ class GatheringModePage(QWidget):
         splitter.setStretchFactor(2, 2)
         layout.addWidget(splitter, stretch=1)
 
+    def path_settings(self) -> tuple[str, str]:
+        ip_page = self.parent_tab.process_pages["VRS"] if self.mode == "AMI" else self
+        return ip_page.ip_in.text().strip(), self.path_in.text().strip()
+
+    def save_paths(self) -> None:
+        if self.mode != "AMI":
+            save_line_edit(self.ip_in, f"gathering/{self.mode}/ip")
+        save_line_edit(self.path_in, f"gathering/{self.mode}/path")
+
+    def validate_paths(self, model: str) -> bool:
+        if self.mode == "AMI":
+            ip, base = self.path_settings()
+            try:
+                if not ip:
+                    raise ValueError(_("VRS 대상 IP를 입력하세요."))
+                validate_ami_path(base, self.parent_tab.process_pages["VRS"].path_in.text(), model)
+            except ValueError as error:
+                QMessageBox.warning(self, _("입력 오류"), str(error))
+                return False
+        return True
+
     def start(self) -> None:
         config = self.parent_tab.read_config()
-        if not config:
+        if not config or not self.validate_paths(config["model"]):
             return
-        config["ip_list_str"] = self.ip_in.text().strip()
-        config["base_path_template"] = self.path_in.text().strip()
-        save_line_edit(self.ip_in, f"gathering/{self.mode}/ip")
-        save_line_edit(self.path_in, f"gathering/{self.mode}/path")
+        config["ip_list_str"], config["base_path_template"] = self.path_settings()
+        self.save_paths()
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self.btn_export.setEnabled(False)
@@ -434,7 +448,7 @@ class GatheringModePage(QWidget):
         incomplete=bool(collection) and not collection.get('complete')
         self.btn_export.setEnabled(not incomplete)
         self.source_history={item.strip_id.upper():{'source_mtime':item.source_mtime,'sources':item.sources} for item in strips}
-        if getattr(self, 'run_context', None) and not getattr(self.worker, '_stop', False):
+        if self.mode != 'AMI' and getattr(self, 'run_context', None) and not getattr(self.worker, '_stop', False):
             from core.yield_handoff import remember
             context = self.run_context
             context['source_history']={item.strip_id.upper():{'source_mtime':item.source_mtime,'sources':item.sources} for item in strips}
@@ -696,6 +710,7 @@ class GatheringTab(QWidget):
         self.chk_vrs = QCheckBox("VRS")
         self.chk_fvi = QCheckBox("FVI")
         self.chk_ivs = QCheckBox("IVS")
+        self.chk_ami = QCheckBox("AMI")
         self.chk_vrs.setChecked(True)
         self.chk_fvi.setChecked(True)
         self.chk_ivs.setChecked(True)
@@ -706,15 +721,18 @@ class GatheringTab(QWidget):
         batch_layout.addWidget(self.chk_vrs)
         batch_layout.addWidget(self.chk_fvi)
         batch_layout.addWidget(self.chk_ivs)
+        batch_layout.addWidget(self.chk_ami)
         batch_layout.addStretch()
         batch_layout.addWidget(self.btn_batch_export)
         
         layout.addWidget(batch_group)
 
         tabs = QTabWidget()
-        tabs.addTab(GatheringModePage("VRS", self), "VRS")
-        tabs.addTab(GatheringModePage("FVI", self), "FVI")
-        tabs.addTab(GatheringModePage("IVS", self), "IVS")
+        self.process_pages = {}
+        for mode in GATHERING_DEFAULTS:
+            page = GatheringModePage(mode, self)
+            self.process_pages[mode] = page
+            tabs.addTab(page, mode)
         layout.addWidget(tabs, stretch=1)
 
     def choose_exclude_json(self) -> None:
@@ -765,12 +783,13 @@ class GatheringTab(QWidget):
         if self.chk_vrs.isChecked(): modes.append("VRS")
         if self.chk_fvi.isChecked(): modes.append("FVI")
         if self.chk_ivs.isChecked(): modes.append("IVS")
+        if self.chk_ami.isChecked(): modes.append("AMI")
         if not modes:
             QMessageBox.warning(self, _("선택 없음"), _("일괄 추출할 공정을 하나 이상 선택하세요."))
             return
             
         config = self.read_config()
-        if not config:
+        if not config or any(not self.process_pages[mode].validate_paths(config["model"]) for mode in modes):
             return
             
         from core.utils import find_batch_lot_folder
@@ -791,6 +810,9 @@ class GatheringTab(QWidget):
             
         from core.rework_scope import load as load_scope
         self.batch_config = config
+        self.batch_path_settings = {mode: self.process_pages[mode].path_settings() for mode in modes}
+        for mode in modes:
+            self.process_pages[mode].save_paths()
         self.batch_rework_scope = load_scope(config['model'], config['lot'])
         self.batch_modes = modes
         self.batch_out_dir = Path(out_dir)
@@ -830,17 +852,7 @@ class GatheringTab(QWidget):
         
         config = dict(self.batch_config)
             
-        from ui.settings_helper import setting_text
-        default_ip = "121-130" if mode == "VRS" else "101-110" if mode == "FVI" else "108"
-        default_path = (
-            "VRSData\\ResultData\\BDM_KINSUS\\BDM_Backup"
-            if mode == "VRS"
-            else "bdm_fkinsus\\BDM_Backup"
-            if mode == "FVI"
-            else "bdm_kinsus\\BDM_BACKUP"
-        )
-        config["ip_list_str"] = setting_text(f"gathering/{mode}/ip", default_ip)
-        config["base_path_template"] = setting_text(f"gathering/{mode}/path", default_path)
+        config["ip_list_str"], config["base_path_template"] = self.batch_path_settings[mode]
         
         self.batch_worker = GatheringWorker(mode=mode, rework_scope=self.batch_rework_scope, **config)
         self.batch_run_context = dict(config)
@@ -888,8 +900,9 @@ class GatheringTab(QWidget):
         context['source_history']={item.strip_id.upper():{'source_mtime':item.source_mtime,'sources':item.sources} for item in strips}
         if incomplete:
             from core.collection import format_report
-            from core.yield_handoff import remember
-            remember(context['model'],lot,kind=mode,output=output,config=context)
+            if mode != 'AMI':
+                from core.yield_handoff import remember
+                remember(context['model'],lot,kind=mode,output=output,config=context)
             report = format_report({'complete': False, 'reports': [collection]}, failures_only=True)
             self._on_batch_failed(
                 _('수집 미완료 — 임시 결과만 보관하고 일괄 추출을 중단했습니다.') + '\n\n' + report
@@ -914,7 +927,7 @@ class GatheringTab(QWidget):
         except OSError as error:
             self._on_batch_failed(str(error))
             return
-        if not getattr(self.batch_worker, '_stop', False):
+        if mode != 'AMI' and not getattr(self.batch_worker, '_stop', False):
             from core.yield_handoff import remember
             context['source_history']={item.strip_id.upper():{'source_mtime':item.source_mtime,'sources':item.sources} for item in strips}
             remember(context['model'], lot, kind=mode, output=output, config=context)

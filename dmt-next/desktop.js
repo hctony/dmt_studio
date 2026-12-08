@@ -1,4 +1,4 @@
-const {app,BrowserWindow,ipcMain,dialog,shell,Menu,clipboard,crashReporter} = require('electron');
+const {app,BrowserWindow,ipcMain,dialog,shell,Menu,clipboard,crashReporter,nativeImage,safeStorage} = require('electron');
 const fs=require('node:fs/promises');const path=require('node:path');
 const {GuiClient}=require('./gui-client');const {installUpdater}=require('./updater');
 const {installLifecycle}=require('./lifecycle');
@@ -7,6 +7,7 @@ const {Measurement}=require('./measurement');
 const {Diagnostics,watchWindow}=require('./diagnostics');
 const {startCollector}=require('./collector-service');
 const {TxtCleanup}=require('./txt-cleanup');
+const {BugReports,captureScreenshot}=require('./bug-reports');
 let win,gui,lifecycle,network,measurement,clientWindow,collector,txtCleanup;
 const privateValues=[];
 const diagnostics=new Diagnostics(app.getPath('userData'),()=>[...privateValues,process.env.DMT_NAS_PASSWORD,...(network?.config.clients||[]).map(c=>c.token)].filter(Boolean));
@@ -48,9 +49,30 @@ app.whenReady().then(async()=>{
   try{for(const line of (await fs.readFile(path.join(app.getPath('userData'),'.env'),'utf8')).split(/\r?\n/))if(line.startsWith('DMT_NAS_PASSWORD='))privateValues.push(line.slice(line.indexOf('=')+1).trim().replace(/^['"]|['"]$/g,''));}catch{}
   gui=new GuiClient(onEvent,{diagnostics,label:'A',env:{DMT_XML_QUEUE:'1',DMT_NAS_GEOMETRY:'1'}});
   measurement=new Measurement(app.getPath('userData'));
-  network=new NetworkServer({root:app.getPath('userData'),uiDir:path.join(__dirname,'ui'),createClient:(event,options)=>new GuiClient(event,{...options,diagnostics,label:path.basename(options.dataDir)}),seed:()=>gui.call('gui.export-settings'),local:gui,measurement,diagnostics,version:app.getVersion()});
+  const bugReports=new BugReports({root:app.getPath('userData'),storage:safeStorage,nativeImage});
+  await bugReports.initialize().catch(error=>diagnostics.write('bug-report-config-unavailable',{code:error.code||'UNKNOWN'}));
+  network=new NetworkServer({root:app.getPath('userData'),uiDir:path.join(__dirname,'ui'),createClient:(event,options)=>new GuiClient(event,{...options,diagnostics,label:path.basename(options.dataDir)}),seed:()=>gui.call('gui.export-settings'),local:gui,measurement,diagnostics,bugReports,version:app.getVersion()});
   await network.initialize();
-  const allBusy=()=>gui.busy||gui.pending.size>0||network.busy||collector?.busy||txtCleanup?.busy;
+  const allBusy=()=>gui.busy||gui.pending.size>0||network.busy||collector?.busy||txtCleanup?.busy||bugReports.busy;
+  const isMainFrame=(event,window)=>window&&!window.isDestroyed()&&event.sender===window.webContents&&event.senderFrame===event.sender.mainFrame;
+  const localReportHandler=(channel,handler)=>ipcMain.handle(channel,(event,...args)=>{
+    if(!isMainFrame(event,win))throw new Error('BUG_REPORT_WINDOW_REQUIRED');
+    return handler(...args);
+  });
+  localReportHandler('bug-report:status',()=>bugReports.status());
+  localReportHandler('bug-report:configure',settings=>bugReports.configure(settings));
+  localReportHandler('bug-report:open',()=>shell.openExternal('https://github.com/'+bugReports.status().repo));
+  localReportHandler('bug-report:submit',async()=>{
+    if(!bugReports.status().configured)throw new Error('BUG_REPORT_NOT_CONFIGURED');
+    return bugReports.submit(await captureScreenshot(win.webContents),'local');
+  });
+  let clientOrigin;
+  ipcMain.handle('bug-report:client-capture',event=>{
+    if(!isMainFrame(event,clientWindow)||new URL(event.senderFrame.url).origin!==clientOrigin){
+      throw new Error('BUG_REPORT_WINDOW_REQUIRED');
+    }
+    return captureScreenshot(event.sender);
+  });
   txtCleanup=new TxtCleanup({root:app.getPath('userData'),collector,diagnostics,idle:()=>!gui.busy&&!gui.pending.size&&!network.busy,barrier:value=>{network.maintenance=value;}});
   await txtCleanup.initialize();txtCleanup.startTimer();app.on('will-quit',()=>txtCleanup.close());
   ipcMain.handle('cleanup:status',()=>txtCleanup.status());
@@ -86,14 +108,17 @@ app.whenReady().then(async()=>{
   async function openClient(value){
     if(clientConnecting)throw new Error('클라이언트 연결 중입니다. / 用戶端連線中。');
     const url=new URL(value);if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.pathname!=='/'||url.search||url.hash)throw new Error('A PC 주소만 입력하세요. 예: http://192.168.0.10:8765 / 請僅輸入 A 電腦位址。');
-    const openedClient=new BrowserWindow({show:false,width:1500,height:1000,title:'DMT Analysis Studio — Client',webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});
+    const openedClient=new BrowserWindow({show:false,width:1500,height:1000,title:'DMT Analysis Studio — Client',webPreferences:{preload:path.join(__dirname,'client-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
     clientConnecting=true;
     watchWindow(openedClient,'client',diagnostics,async(details,id)=>{if(openedClient.isDestroyed()||win.isDestroyed())return;lifecycle?.show();const result=await dialog.showMessageBox(win,{type:'error',title:'DMT Analysis Studio',message:translate('클라이언트 화면이 중단되었습니다. A PC의 수집은 계속될 수 있습니다. 진단 로그를 내보내 주세요.'),detail:`${details.reason} · ${id}`,buttons:[translate('다시 연결'),translate('닫기')],defaultId:0,cancelId:1});if(result.response===0&&!openedClient.isDestroyed()){openedClient.webContents.reload();openedClient.show();}});
     openedClient.webContents.setWindowOpenHandler(()=>({action:'deny'}));
-    openedClient.webContents.on('will-navigate',(event,target)=>{if(new URL(target).origin!==url.origin)event.preventDefault();});
+    const blockOtherOrigins=(event,target)=>{if(new URL(target).origin!==url.origin)event.preventDefault();};
+    openedClient.webContents.on('will-navigate',blockOtherOrigins);
+    openedClient.webContents.on('will-redirect',blockOtherOrigins);
     openedClient.on('closed',()=>{
       if(clientWindow!==openedClient)return;
       clientWindow=null;
+      clientOrigin=null;
       if(!appQuitting)void rememberClient(url.origin,false);
       lifecycle?.show();
     });
@@ -101,6 +126,7 @@ app.whenReady().then(async()=>{
       await openedClient.loadURL(url.href);
       const previous=clientWindow;
       clientWindow=openedClient;
+      clientOrigin=url.origin;
       if(previous&&!previous.isDestroyed())previous.close();
       await rememberClient(url.origin,true);
       if(openedClient.isDestroyed())return false;
@@ -191,7 +217,7 @@ app.whenReady().then(async()=>{
   win=new BrowserWindow({width:1500,height:1000,minWidth:900,minHeight:650,backgroundColor:'#f3f6fb',title:'DMT Analysis Studio',webPreferences:{preload:path.join(__dirname,'desktop-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true,offscreen:!app.isPackaged&&process.env.DMT_HEADLESS==='1'}});
   watchWindow(win,'local',diagnostics);
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
-  const lifecycleGui={get busy(){return gui.busy||network.busy||collector?.busy||txtCleanup?.busy;},get pending(){return gui.pending;},close(){network.close();measurement.close();gui.close();}};
+  const lifecycleGui={get busy(){return gui.busy||network.busy||collector?.busy||txtCleanup?.busy||bugReports.busy;},get pending(){return gui.pending;},close(){network.close();measurement.close();gui.close();}};
   lifecycle=installLifecycle({app,win,gui:lifecycleGui,iconPath:path.join(__dirname,'assets','tray.ico')});
   app.on('before-quit',event=>{
     if(!event.defaultPrevented){appQuitting=true;clearTimeout(restoreTimer);}

@@ -43,6 +43,19 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(hosts['pc2']['state'],'complete');self.assertEqual(hosts['pc2']['matched_strips'],0)
         self.assertEqual(hosts['offline']['state'],'incomplete');self.assertTrue(hosts['offline']['errors'])
         self.assertNotIn(self.token,json.dumps(report))
+    def test_ami_collection_verifies_and_archives_operator_history(self):
+        from core.collection import collect
+        from core.inspection_history import search
+
+        source = self.txt(lot='RX-AMI-')
+        named = source.with_name('MODEL_RX-AMI-_admin_2026-12-08 132845.txt')
+        source.rename(named)
+        parsed, report = collect([self.pc], 30, 'RX-AMI-', 'AMI', lambda:False, lambda message:None)
+        self.assertTrue(report['complete'], report)
+        self.assertEqual(report['mode'], 'AMI')
+        self.assertEqual(parsed[self.pc][0][0], named)
+        records = search(lot='RX-AMI-', mode='AMI', operator='admin')
+        self.assertTrue(any(record['source_path'] == str(named) for record in records))
     def test_warm_cache_queries_other_lot_without_rereading_original(self):
         file=self.txt();file.write_text(file.read_text()+'1,OTHER-,OTHER-01\nOTHER-,OTHER-01,2,1,T,OT12\nOTHER-,OTHER-01,EOS\n')
         first,report=self.collect();second,warm=self.collect(lot='OTHER-')

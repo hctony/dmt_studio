@@ -271,14 +271,17 @@ class Controller(C.QObject):
         except Exception: traceback.print_exc(file=sys.stderr)
 
     def gathering_roots(self):
-        from ui.tabs.gathering_tab import GatheringModePage
-        from workers.gather_workers import GatheringWorker
+        from workers.gather_workers import GatheringWorker, validate_ami_path
         tab = self.window.centralWidget().widget(3)
+        model = tab.model_in.text().strip()
         result = []
-        for page in tab.findChildren(GatheringModePage):
-            worker = GatheringWorker(page.mode, page.ip_in.text(), page.path_in.text(),
-                tab.model_in.text(), tab.lot_in.text(), 0, 0, 0, '170', set(), set())
+        for page in tab.process_pages.values():
+            ips, base = page.path_settings()
+            worker = GatheringWorker(page.mode, ips, base,
+                model, tab.lot_in.text(), 0, 0, 0, '170', set(), set())
             try:
+                if page.mode == 'AMI':
+                    validate_ami_path(base, tab.process_pages['VRS'].path_in.text(), model)
                 result.extend({'mode': page.mode, 'path': str(path)} for path in worker.build_paths())
                 # Older untouched profiles list just IVS station 108. Also
                 # authorize the standard ten-station IVS share for collection.
@@ -295,10 +298,9 @@ class Controller(C.QObject):
         from remote_paths import configured_work_roots
         from core.ivs_result_transfer import CONFIG_NAME
         from core.yield_handoff import _write
-        from ui.tabs.gathering_tab import GatheringModePage
         gathering_tab = self.window.centralWidget().widget(3)
-        settings = {page.mode: [page.ip_in.text(), page.path_in.text()]
-                    for page in gathering_tab.findChildren(GatheringModePage) if page.mode in {'IVS', 'VRS'}}
+        settings = {stage: gathering_tab.process_pages[stage].path_settings()
+                    for stage in ('IVS', 'VRS', 'AMI')}
         if settings != self.last_gathering_config:
             _write(self.input_path.parent / CONFIG_NAME, json.dumps(settings, ensure_ascii=False))
             self.last_gathering_config = settings
@@ -352,7 +354,7 @@ class Controller(C.QObject):
                 result = {'name': name}
             elif method=='gui.cleanup-roots':
                 if os.environ.get('DMT_REMOTE_SESSION')=='1':raise PermissionError('A PC administrator only')
-                result = [row for row in self.gathering_roots() if not row.get('extra')]
+                result = [row for row in self.gathering_roots() if not row.get('extra') and row['mode'] != 'AMI']
             elif method=='gui.image-step':
                 tabs=self.window.centralWidget()
                 if tabs.currentIndex()==0 and not self.waiters and not any(isinstance(w,W.QDialog) and w.isVisible() for w in self.app.topLevelWidgets()):

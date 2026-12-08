@@ -32,6 +32,26 @@ async function fixture(t,concurrency=1){const root=await fs.mkdtemp(path.join(os
  const rpc=async(i,method,args)=>{const res=await api(i,'/api/rpc',{method,args});const value=await res.json();if(!res.ok)throw new Error(value.error);return value;};
  t.after(async()=>{server.close();measurement.close();assert(within(os.tmpdir(),root));await fs.rm(root,{recursive:true,force:true});});return {server,root,sources,measurement,clients,api,rpc,base};}
 test('HTTP authentication, origin and static allowlist protect A PC',async t=>{const s=await fixture(t);assert.equal((await fetch(s.base+'/api/status')).status,401);assert.equal(s.clients.length,1);assert.equal((await s.api(0,'/api/status',undefined,{Origin:'https://evil.example'})).status,403);assert.equal((await fetch(s.base+'/network-server.json')).status,403);const html=await(await fetch(s.base)).text();assert(html.includes('remote-client.js'));assert(!html.includes('network-panel.js'));assert(html.includes("connect-src 'self'"));});
+test('bug reports require a LAN key and forward only the JPEG body',async t=>{
+ const s=await fixture(t);
+ const jpeg=Buffer.from([0xff,0xd8,0xff,0xd9]);
+ const posts=[];
+ s.server.bugReports={status:()=>({configured:true}),submit:async(bytes,sender)=>{posts.push({bytes,sender});return {id:'test-report'};}};
+ const post=(key,type='image/jpeg')=>fetch(s.base+'/api/bug-report',{
+  method:'POST',headers:{'Content-Type':type,...(key?{Authorization:'Bearer '+key}:{})},body:jpeg,
+ });
+ const key=s.server.config.clients[0].token;
+ assert.equal((await post(null)).status,401);
+ assert.equal((await post(key,'application/json')).status,403);
+ const response=await post(key);
+ assert.equal(response.status,201);
+ assert.deepEqual(await response.json(),{id:'test-report'});
+ assert.deepEqual(posts,[{bytes:jpeg,sender:'B'}]);
+ assert.equal(s.server.sessions.size,0);
+ const config=path.join(s.sources,'bug-report-config.json');
+ await fs.writeFile(config,'{}');
+ assert.equal((await s.api(0,'/api/browse',{path:config})).status,403);
+});
 test('B/C/D get different backend processes, settings and output directories',async t=>{const s=await fixture(t);for(let n=0;n<3;n++)assert.equal((await s.api(n)).status,200);assert.equal(s.server.sessions.size,3);const sessions=[...s.server.sessions.values()];assert.equal(new Set(sessions.map(x=>x.dir)).size,3);assert.equal(new Set(sessions.map(x=>x.client.options.env.DMT_SETTINGS_FILE)).size,3);for(const x of sessions){assert.equal(x.client.options.env.DMT_REMOTE_SESSION,'1');assert.equal(x.client.options.env.DMT_CACHE_DIR,path.join(s.root,'cache'));}await s.rpc(0,'gui.action',{action:'input',value:'B LOT'});assert.equal(sessions[0].client.input,'B LOT');assert.equal(sessions[1].client.input,undefined);});
 test('concurrency one queues C, locks its inputs and admits after B completes',async t=>{const s=await fixture(t);await s.rpc(0,'gui.action',{action:'click'});let started=false;const queued=s.rpc(1,'gui.action',{action:'click'}).then(()=>started=true);await new Promise(r=>setTimeout(r,50));assert.equal(started,false);assert.equal((await(await s.api(1)).json()).queue,true);assert.equal(s.server.busy,true);await assert.rejects(s.rpc(1,'gui.action',{action:'input',value:'wrong LOT'}),/排隊/);await assert.rejects(s.server.stop(),/작업/);await s.rpc(0,'dialog.reply',{id:1,value:true});await queued;assert.equal(started,true);assert.equal(s.server.leases.size,1);await s.rpc(1,'dialog.reply',{id:1,value:true});assert.equal(s.server.busy,false);assert(s.measurement.runs.some(x=>x.client===Array.from(s.server.sessions.values())[1].id&&x.waitMs>0));});
 test('concurrency two actually admits two independent sessions',async t=>{const s=await fixture(t,2);await Promise.all([s.rpc(0,'gui.action',{action:'click'}),s.rpc(1,'gui.action',{action:'click'})]);assert.equal(s.server.leases.size,2);assert.equal(s.server.queue.length,0);await Promise.all([s.rpc(0,'dialog.reply',{id:1}),s.rpc(1,'dialog.reply',{id:1})]);assert.equal(s.server.leases.size,0);});

@@ -19,7 +19,7 @@ class InspectionHistoryTab(QWidget):
         filters = QHBoxLayout()
         self.lot_in = QLineEdit(); self.strip_in = QLineEdit(); self.operator_in = QLineEdit()
         self.mode_in = QComboBox(); self.mode_in.addItem(_('전체 공정'), '')
-        for stage in ('IVS','VRS','FVI'):self.mode_in.addItem(stage,stage)
+        for stage in ('IVS','VRS','FVI','AMI'):self.mode_in.addItem(stage,stage)
         for label, widget in [('LOT', self.lot_in), ('StripID', self.strip_in),
                               (_('작업자'), self.operator_in), (_('공정'), self.mode_in)]:
             filters.addWidget(QLabel(label)); filters.addWidget(widget)

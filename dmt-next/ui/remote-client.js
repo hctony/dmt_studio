@@ -73,6 +73,11 @@
   return close;
  }
  window.studio={remote:true,showFileDialog,language:async()=>{},snapshot:()=>rpc('gui.snapshot'),action:args=>rpc('gui.action',args),reply:args=>rpc('dialog.reply',args),stepImage:direction=>rpc('gui.image-step',{direction}),onEvent:fn=>{listeners.add(fn);return()=>listeners.delete(fn);},
+  submitBugReport:window.dmtCaptureBugReport?async()=>{
+   if(!connected)throw new Error('BUG_REPORT_CONNECT_REQUIRED');
+   const jpeg=await window.dmtCaptureBugReport();
+   return (await request('/api/bug-report',{method:'POST',headers:{'Content-Type':'image/jpeg'},body:new Uint8Array(jpeg)})).json();
+  }:undefined,
   workflow:(method,args)=>rpc('workflow.'+method,args),exportWorkflows:async()=>{saveBlob(new Blob([JSON.stringify(await rpc('workflow.export'),null,2)],{type:'application/json'}),'dmt-workflows.json');return 'download';},
   modelSettings:()=>rpc('gui.models'),applyModel:args=>rpc('gui.apply-model',args),importSettings:()=>new Promise((resolve,reject)=>{const input=document.createElement('input');input.type='file';input.accept='.json,.txt';input.oncancel=()=>resolve(null);input.onchange=async()=>{try{if(input.files[0].size>5*1024*1024)throw new Error('Maximum 5 MB');resolve(await rpc('gui.import-models',{data:JSON.parse((await input.files[0].text()).replace(/^\uFEFF/,''))}));}catch(e){reject(e);}};input.click();}),
   backendStatus:async()=>({error:null}),retryBackend:async()=>{throw new Error(text('A PC 관리자에게 분석 엔진 재연결을 요청하세요.','請聯絡 A 電腦管理員重新連接分析引擎。'));},

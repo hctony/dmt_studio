@@ -1,15 +1,16 @@
 /* LAN gateway. Each access key owns an independent original backend process. */
 const http=require('node:http'),fs=require('node:fs/promises'),sync=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto');
 const {pipeline}=require('node:stream/promises');
+const {CONFIG_NAME,MAX_REPORT_BYTES}=require('./bug-reports');
 const deny=message=>{const e=new Error(message);e.status=403;return e;};
 const within=(root,file)=>{const relative=path.relative(root,file);return relative===''||(!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative));};
-const protectedPath=file=>file.split(/[\\/]/).some(p=>['.env','.git','.ssh','.aws','settings.ini','network-server.json','network-work-roots.json','network-gathering-config.json','client-connection.json'].includes(p.toLowerCase()));
+const protectedPath=file=>file.split(/[\\/]/).some(p=>['.env','.git','.ssh','.aws','settings.ini','network-server.json','network-work-roots.json','network-gathering-config.json','client-connection.json',CONFIG_NAME].includes(p.toLowerCase()));
 const controls=widget=>widget?[widget,...(widget.children||[]).flatMap(controls),...controls(widget.content)]:[];
 const json=(res,value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
 async function body(req,limit=2*1024*1024){let size=0;const chunks=[];for await(const chunk of req){size+=chunk.length;if(size>limit){const e=new Error('파일/요청이 너무 큽니다. / 檔案或請求過大。');e.status=413;throw e;}chunks.push(chunk);}return Buffer.concat(chunks);}
 class NetworkServer {
- constructor({root,uiDir,createClient,seed,local,measurement,version,diagnostics}){
-  Object.assign(this,{root,uiDir,createClient,seed,local,measurement,version,diagnostics});this.sessions=new Map();this.opening=new Map();this.queue=[];this.leases=new Set();this.server=null;this.accepting=false;this.authFailures=new Map();this.tickets=new Map();this.transfers=0;
+ constructor({root,uiDir,createClient,seed,local,measurement,version,diagnostics,bugReports}){
+  Object.assign(this,{root,uiDir,createClient,seed,local,measurement,version,diagnostics,bugReports});this.sessions=new Map();this.opening=new Map();this.queue=[];this.leases=new Set();this.server=null;this.accepting=false;this.authFailures=new Map();this.tickets=new Map();this.transfers=0;
   this.healthTimer=setInterval(()=>{for(const s of this.sessions.values())if(s.lastPoll&&Date.now()-s.lastPoll>20000&&!s.pollLost){s.pollLost=true;this.diagnostics?.write('client-poll-lost',{client:s.name,session:s.id,context:s.client.snapshot?.context,busy:s.client.busy,resources:s.client.lastResources});}},5000);this.healthTimer.unref();
   this.config={enabled:false,host:'0.0.0.0',port:8765,concurrency:1,roots:[],clients:['B','C','D'].map(name=>({name,token:crypto.randomBytes(32).toString('hex')}))};
   this.localSession={id:'A',name:'A (local)',client:local,events:[],seq:0,inFlight:0,queued:false};
@@ -159,14 +160,24 @@ class NetworkServer {
   const host=String(req.headers.host||'').toLowerCase();const allowed=new Set(this.addresses().map(v=>new URL(v).host));for(const name of ['localhost',os.hostname().toLowerCase(),os.hostname().toLowerCase()+'.local'])allowed.add(`${name}:${this.server?.address()?.port||this.config.port}`);if(!allowed.has(host))throw deny('Invalid host');
   if(req.headers.origin&&req.headers.origin!==`http://${host}`)throw deny('Invalid origin');
   const url=new URL(req.url,`http://${host}`);const route=url.pathname;
-  if(!route.startsWith('/api/')){if(req.method!=='GET')throw deny('Method not allowed');const assets=new Set(['studio.js','studio.css','translations.js','model-settings.js','workflow.js','update-dialog.js','backend-recovery.js','remote-client.js','txt-cleanup-panel.js']);let name=route.slice(1);let content;
+  if(!route.startsWith('/api/')){if(req.method!=='GET')throw deny('Method not allowed');const assets=new Set(['studio.js','studio.css','translations.js','model-settings.js','workflow.js','update-dialog.js','backend-recovery.js','remote-client.js','txt-cleanup-panel.js','bug-report.js']);let name=route.slice(1);let content;
    if(route==='/'){content=await fs.readFile(path.join(this.uiDir,'studio.html'),'utf8');content=content.replace("connect-src 'none'","connect-src 'self'").replace('<script src="studio.js">','<script src="remote-client.js"></script><script src="studio.js">').replace('<script src="network-panel.js"></script>','');res.setHeader('Content-Type','text/html; charset=utf-8');}
    else{if(!assets.has(name))throw deny('Not found');content=await fs.readFile(path.join(this.uiDir,name));res.setHeader('Content-Type',name.endsWith('.css')?'text/css; charset=utf-8':'text/javascript; charset=utf-8');}
    res.setHeader('Cache-Control','no-store');res.end(content);return;
   }
   if(!this.accepting)throw new Error('서버가 종료 중입니다. / 伺服器正在關閉。');
   if(route==='/api/file'&&req.method==='GET'){const key=url.searchParams.get('ticket');const ticket=this.tickets.get(key);if(!ticket||ticket.expires<Date.now())throw deny('Download link expired');this.tickets.delete(key);await this.download(ticket.session,ticket.name,res);return;}
-  const identity=this.authenticate(req);const s=await this.getSession(identity);
+  const identity=this.authenticate(req);
+  if(route==='/api/bug-report'&&req.method==='POST'){
+   if(req.headers['content-type']!=='image/jpeg')throw deny('BUG_REPORT_INVALID_IMAGE');
+   if(!this.bugReports?.status().configured){json(res,{error:'BUG_REPORT_NOT_CONFIGURED'},503);return;}
+   this.transfers++;
+   try{
+    json(res,await this.bugReports.submit(await body(req,MAX_REPORT_BYTES),identity.name),201);
+   }finally{this.transfers--;}
+   return;
+  }
+  const s=await this.getSession(identity);
   if(route==='/api/events'&&req.method==='GET'){
    if(s.pollLost)this.diagnostics?.write('client-reconnected',{client:s.name,session:s.id,gapMs:Date.now()-s.lastPoll});
    s.lastPoll=Date.now();s.pollLost=false;

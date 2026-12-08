@@ -91,7 +91,7 @@ def decode_original(body):
 def record_file(file, lot, mode):
     """Archive all blocks for this collected LOT before merging/rework selection."""
     from core.collection import iter_blocks
-    if mode not in {'IVS', 'VRS', 'FVI'}:
+    if mode not in {'IVS', 'VRS', 'FVI', 'AMI'}:
         raise ValueError('HISTORY_STAGE_INVALID')
     with closing(connect()) as db, db:
         existing = db.execute('SELECT COUNT(*) FROM inspections WHERE mode=? AND source_path=? AND hash=? AND source_mtime_ns=? AND lot=?',

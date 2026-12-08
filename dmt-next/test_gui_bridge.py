@@ -1101,6 +1101,74 @@ class GuiTests(unittest.TestCase):
             ivs, _ = gather('IVS')
             self.assertEqual(ivs, {'RX1234-01': []})
 
+    def test_ami_gathers_only_its_path_with_live_vrs_ips(self):
+        from core.yield_handoff import latest
+        from workers.gather_workers import GatheringWorker
+
+        tab = self.tab(3)
+        ami, vrs = (tab.process_pages[mode] for mode in ('AMI', 'VRS'))
+        self.assertFalse(tab.chk_ami.isChecked())
+        vrs.ip_in.setText('172.16.20.101-102')
+        vrs.path_in.setText(r'VRSData\VRS\{model}')
+        ami.path_in.setText(r'VRSData\VRS')
+        self.assertFalse(ami.validate_paths('TEST-AMI'))
+        self.assertIn('검색 폴더가 서로 겹칩니다', self.dialogs[-1][1]['text'])
+        ami.path_in.setText(r'AMIData\AMI\{model}')
+        vrs.ip_in.setText('172.16.20.106-107')
+        self.assertEqual(ami.shared_ip.text(), vrs.ip_in.text())
+        tab.model_in.setText('TEST-AMI')
+        paths = [row['path'] for row in self.c.gathering_roots() if row['mode']=='AMI']
+        self.assertEqual(paths, [rf'\\172.16.20.{host}\AMIData\AMI\TEST-AMI' for host in (106,107)])
+        inputs = {}
+        for mode, code in [('AMI', 'SM03'), ('VRS', 'EN02')]:
+            folder = self.root / mode
+            folder.mkdir()
+            (folder/'source.txt').write_text(f'1,RXAMI-,RXAMI-01\nRXAMI-,RXAMI-01,1,1,T,{code}\nRXAMI-,RXAMI-01,EOS\n')
+            inputs[mode] = folder
+        output = self.root/'output'
+        output.mkdir()
+        tab.lot_in.setText('RXAMI-')
+        tab.exclude_json_in.clear()
+        tab.skipdata_in.clear()
+        tab.ski_in.clear()
+        tab.x_count_in.setText('2')
+        tab.y_count_in.setText('2')
+        tab.allowance_in.setText('3')
+        for check in (tab.chk_fvi, tab.chk_ivs):
+            check.setChecked(False)
+        tab.chk_vrs.setChecked(True)
+        tab.chk_ami.setChecked(True)
+        self.answers['directory'] = str(output)
+        self.c.input_path = self.root/'gui-inputs.json'
+        build_paths = GatheringWorker.build_paths
+
+        def source_roots(worker):
+            if worker.mode not in inputs:
+                return build_paths(worker)
+            self.assertEqual(worker.ip_list_str, '172.16.20.106-107')
+            if worker.mode == 'AMI':
+                self.assertEqual(worker.base_path_template, r'AMIData\AMI\{model}')
+            return [inputs[worker.mode]]
+
+        with patch('core.yield_handoff.DATA_DIR', self.root), \
+             patch('core.utils.find_batch_lot_folder', return_value=''), \
+             patch('ui.tabs.gathering_tab.save_line_edit'), \
+             patch.object(GatheringWorker, 'build_paths', source_roots):
+            self.action(tab.btn_batch_export,'click')
+            deadline = time.monotonic()+8
+            while not tab.btn_batch_export.isEnabled() and time.monotonic()<deadline:
+                self.app.processEvents()
+                time.sleep(.01)
+            self.assertTrue(tab.btn_batch_export.isEnabled())
+            tab.batch_dialog.close()
+            ami_result = (output/'Gather_AMI_RXAMI-.txt').read_text()
+            vrs_result = (output/'Gather_VRS_RXAMI-.txt').read_text()
+            self.assertIn('SM03', ami_result)
+            self.assertNotIn('EN02', ami_result)
+            self.assertIn('EN02', vrs_result)
+            self.assertIn('vrs_txt_in', latest()['fields'])
+            self.assertNotIn('ami_txt_in', latest()['fields'])
+
     def test_three_process_batch_export(self):
         from core.gather_txt import STRIP_ID_WARNING
         from workers.gather_workers import GatheringWorker
@@ -1526,7 +1594,10 @@ class GuiTests(unittest.TestCase):
         from ui.tabs.gathering_tab import GatheringModePage
         tab=self.tab(3)
         pages=tab.findChildren(GatheringModePage)
-        for page in pages:page.ip_in.setText('101-102');page.path_in.setText('TEST_BACKUP')
+        for page in pages:
+            if page.mode != 'AMI':
+                page.ip_in.setText('101-102')
+                page.path_in.setText('TEST_BACKUP')
         self.c.handle({'id':901,'method':'gui.cleanup-roots'})
         result=next(e['result'] for e in self.events if e.get('id')==901)
         self.assertEqual(len(result),6);self.assertEqual({r['mode'] for r in result},{'IVS','FVI','VRS'})

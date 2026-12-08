@@ -38,3 +38,6 @@ aside{overflow-y:auto}nav,footer{flex-shrink:0}
 .saved-image-gallery .image{display:block;width:100%;max-height:60vh;object-fit:contain;background:#edf3fa}
 @media(max-width:680px){.saved-image-gallery>.row:has(.image){grid-template-columns:1fr}}
 button.defect-download-button{background:#2674c5;color:white}
+#bug-report{position:fixed;right:24px;bottom:18px;z-index:31;border:1px solid #b6cee6;background:white;box-shadow:0 4px 18px #24435e20}
+#bug-report-status{position:fixed;right:24px;bottom:64px;z-index:31;max-width:min(410px,90vw);padding:10px 14px;border:1px solid #b6cee6;border-radius:8px;background:white;box-shadow:0 4px 18px #24435e20}
+.modal:has(.bug-report-settings){width:min(580px,95vw)}

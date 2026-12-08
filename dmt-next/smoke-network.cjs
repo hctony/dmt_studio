@@ -1,5 +1,19 @@
 /* Three real remote backends plus an actual browser client and local mode panel. */
-const {app,BrowserWindow}=require('electron'),fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),net=require('node:net');
+const {app,BrowserWindow,nativeImage}=require('electron'),fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),net=require('node:net');
+const {BugReports}=require('./bug-reports');
+const bugWrites=[];
+const reportToken='github_pat_synthetic_test_only';
+BugReports.prototype.github=async function(endpoint,token,payload){
+ assert.equal(token,reportToken);
+ if(!payload)return {private:endpoint==='/repos/demo/private-reports'};
+ assert.match(endpoint,/^\/repos\/demo\/private-reports\/contents\/screenshots\/[\d-]+\/[\w-]+\.jpg$/);
+ assert.deepEqual(Object.keys(payload).sort(),['content','message']);
+ const image=nativeImage.createFromBuffer(Buffer.from(payload.content,'base64'));
+ assert(!image.isEmpty());
+ assert(Math.max(image.getSize().width,image.getSize().height)<=1920);
+ bugWrites.push(endpoint);
+ return {};
+};
 const root=path.join(__dirname,'smoke-user-data','network-'+Date.now());fs.mkdirSync(root,{recursive:true});const sources=path.join(root,'sources');fs.mkdirSync(sources);const tokens=['B','C','D'].map(name=>({name,token:name.repeat(64)}));
 fs.writeFileSync(path.join(root,'network-server.json'),JSON.stringify({enabled:false,host:'127.0.0.1',port:8765,concurrency:2,roots:[sources],clients:tokens}));
 const txt=path.join(sources,'gather.txt'),ids=path.join(sources,'strips.json');fs.writeFileSync(txt,'1,TEST-,TEST-01\nTEST-,TEST-01,1,1,T,SM03\nTEST-,TEST-01,EOS\n');fs.writeFileSync(ids,JSON.stringify({lot_id:'TEST-',strip_ids:['TEST-01']}));
@@ -13,6 +27,13 @@ const deadline=setTimeout(()=>{console.error('Network integration smoke timed ou
 const walk=w=>!w?[]:[w,...(w.children||[]).flatMap(walk),...walk(w.content)];
 app.whenReady().then(async()=>{try{
  let win;for(let n=0;n<100;n++){win=BrowserWindow.getAllWindows()[0];if(win&&!win.webContents.isLoading())break;await delay(100);}const js=code=>win.webContents.executeJavaScript(code);await js('window.studio.snapshot()');
+ const configureReport=repo=>js('window.studio.saveBugReportSettings('+JSON.stringify({repo,token:reportToken})+')');
+ await assert.rejects(configureReport('demo/public-reports'),/BUG_REPORT_PRIVATE_REPO_REQUIRED/);
+ assert.deepEqual(await configureReport('demo/private-reports'),{repo:'demo/private-reports',configured:true});
+ assert(!fs.readFileSync(path.join(root,'bug-report-config.json'),'utf8').includes(reportToken));
+ await js("document.getElementById('bug-report').click()");
+ for(let n=0;n<100&&bugWrites.length<1;n++)await delay(50);
+ assert.equal(bugWrites.length,1,'local screenshot upload did not finish');
  await js("document.getElementById('network-mode').click()");for(let n=0;n<100;n++){if(await js("!!document.getElementById('network-panel')"))break;await delay(100);}assert(await js("!!document.getElementById('server-concurrency')"));
  const port=await new Promise(resolve=>{const probe=net.createServer();probe.listen(0,'127.0.0.1',()=>{const p=probe.address().port;probe.close(()=>resolve(p));});});
  await js(`window.studio.configureNetwork(${JSON.stringify({port,concurrency:2,roots:[sources]})})`);const status=await js('window.studio.startServer()');const base=status.urls[0];
@@ -269,6 +290,22 @@ app.whenReady().then(async()=>{try{
  const localClient=BrowserWindow.getAllWindows().find(w=>w.id!==win.id);
  assert(localClient);
  assert(await localClient.webContents.executeJavaScript('window.studio.remote===true'));
+ const clientJs=code=>localClient.webContents.executeJavaScript(code);
+ assert(await clientJs("(async()=>{try{await window.dmtCaptureBugReport();return false;}catch(error){return error.message.includes('BUG_REPORT_CLICK_REQUIRED');}})()"));
+ await clientJs('(()=>{const key=document.querySelector(".overlay input[type=password]");if(key){key.value='+JSON.stringify(tokens[0].token)+';key.form.requestSubmit();}})()');
+ for(let n=0;n<100;n++){
+  if(await clientJs("document.querySelectorAll('#navigation button').length===12"))break;
+  await delay(50);
+ }
+ assert(await clientJs("document.querySelectorAll('#navigation button').length===12"));
+ const point=await clientJs("(()=>{const b=document.getElementById('bug-report').getBoundingClientRect();return {x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)};})()");
+ localClient.focus();
+ localClient.webContents.sendInputEvent({type:'mouseMove',...point});
+ localClient.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,...point});
+ localClient.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,...point});
+ for(let n=0;n<100&&bugWrites.length<2;n++)await delay(50);
+ assert.equal(bugWrites.length,2,'client screenshot upload did not finish: '+await clientJs("document.getElementById('bug-report-status').textContent"));
+ assert.notEqual(bugWrites[0],bugWrites[1]);
  assert.equal((await js('window.studio.networkStatus()')).running,true);
  assert.equal((await js('window.studio.networkStatus()')).sessions.length,4);
  localClient.close();
@@ -280,5 +317,5 @@ app.whenReady().then(async()=>{try{
  for(let n=0;n<100;n++){if(fs.readFileSync(path.join(root,'diagnostics/events.jsonl'),'utf8').includes('renderer-gone'))break;await delay(50);}assert(fs.readFileSync(path.join(root,'diagnostics/events.jsonl'),'utf8').includes('renderer-gone'));assert(!win.isDestroyed());nativeDialog.showMessageBox=originalMessage;
  const originalSave=nativeDialog.showSaveDialog;const diagnosticFile=path.join(root,'diagnostic-export.json');nativeDialog.showSaveDialog=async()=>({canceled:false,filePath:diagnosticFile});await js('window.studio.exportDiagnostics()');nativeDialog.showSaveDialog=originalSave;const diagnostic=JSON.parse(fs.readFileSync(diagnosticFile));assert(diagnostic.logs['events.jsonl'].includes('renderer-gone'));assert(!JSON.stringify(diagnostic).includes(tokens[0].token));
  client.close();external.close();meter.close();
- console.log(JSON.stringify({threeIndependentBackends:true,originalYieldCalculation:true,isolatedResults:true,remoteSaveDownload:true,browserTenTabs:true,traditionalChinese:true,hostAndProcessMetrics:true,electronClientSandbox:true,rendererCrashCaptured:true,diagnosticExport:true,ivsSingleDefectRate:true,ivsStopControl:true,reportCodePreview:true,originalXmlSkiTxtComparison:true,rawSourcePreservedInChinese:true,tenSamplesPerCode:true,remoteImageRangeDialog:true,fullCountsPreserved:true}));app.quit();
+ console.log(JSON.stringify({threeIndependentBackends:true,originalYieldCalculation:true,isolatedResults:true,remoteSaveDownload:true,browserTenTabs:true,traditionalChinese:true,hostAndProcessMetrics:true,electronClientSandbox:true,rendererCrashCaptured:true,diagnosticExport:true,desktopAndClientBugScreenshots:true,ivsSingleDefectRate:true,ivsStopControl:true,reportCodePreview:true,originalXmlSkiTxtComparison:true,rawSourcePreservedInChinese:true,tenSamplesPerCode:true,remoteImageRangeDialog:true,fullCountsPreserved:true}));app.quit();
 }catch(e){console.error(e);app.exit(1);}});

@@ -4,7 +4,7 @@ from core.i18n import _
 
 import traceback
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import QThread, Signal
 
@@ -23,6 +23,34 @@ from core.cancellation import OperationCancelled
 def _setting_text(key: str, default: str = "") -> str:
     value = APP_SETTINGS.value(key, default)
     return str(value) if value is not None else default
+
+
+GATHERING_DEFAULTS = {
+    "VRS": ("121-130", r"VRSData\ResultData\BDM_KINSUS\BDM_Backup"),
+    "FVI": ("101-110", r"bdm_fkinsus\BDM_Backup"),
+    "IVS": ("108", r"bdm_kinsus\BDM_BACKUP"),
+    "AMI": ("", ""),
+}
+
+
+def gathering_path_settings(mode: str) -> tuple[str, str]:
+    ip_mode = "VRS" if mode == "AMI" else mode
+    return (
+        _setting_text(f"gathering/{ip_mode}/ip", GATHERING_DEFAULTS[ip_mode][0]),
+        _setting_text(f"gathering/{mode}/path", GATHERING_DEFAULTS[mode][1]),
+    )
+
+
+def validate_ami_path(ami: str, vrs: str, model: str) -> None:
+    def resolve(template, mode):
+        return PureWindowsPath(template.strip().replace("{model}", model).replace("{mode}", mode))
+
+    ami_path = resolve(ami, "AMI")
+    if not ami_path.parts or ami_path.anchor or ".." in ami_path.parts:
+        raise ValueError(_("AMI 검색 경로에 공유 폴더명부터 입력하세요."))
+    vrs_path = resolve(vrs, "VRS")
+    if vrs_path.parts and (ami_path.is_relative_to(vrs_path) or vrs_path.is_relative_to(ami_path)):
+        raise ValueError(_("AMI와 VRS의 검색 폴더가 서로 겹칩니다. 별도 폴더를 지정하세요."))
 
 
 class GatheringWorker(QThread):
@@ -261,9 +289,14 @@ class GatheringWorker(QThread):
                 self.failed.emit(traceback.format_exc())
 
     def build_paths(self) -> list[Path]:
+        ips = self.parse_ips()
+        if self.mode == "AMI":
+            validate_ami_path(self.base_path_template, "", self.model)
+            if not ips:
+                raise ValueError(_("VRS 대상 IP를 입력하세요."))
         actual_sub_path = self.base_path_template.replace("{model}", self.model).replace("{mode}", self.mode).strip().strip("\\")
         paths: list[Path] = []
-        for ip in self.parse_ips():
+        for ip in ips:
             paths.append(Path(f"\\\\{ip}\\{actual_sub_path}"))
         return paths
 
@@ -299,16 +332,11 @@ class StripGatherSearchThread(QThread):
         self.model = model.strip()
 
     def build_paths(self, mode: str) -> list[Path]:
-        default_ip = "121-130" if mode == "VRS" else "101-110" if mode == "FVI" else "108"
-        default_path = (
-            "VRSData\\ResultData\\BDM_KINSUS\\BDM_Backup"
-            if mode == "VRS"
-            else "bdm_fkinsus\\BDM_Backup"
-            if mode == "FVI"
-            else "bdm_kinsus\\BDM_BACKUP"
-        )
-        ip_text = _setting_text(f"gathering/{mode}/ip", default_ip)
-        path_template = _setting_text(f"gathering/{mode}/path", default_path)
+        ip_text, path_template = gathering_path_settings(mode)
+        if mode == "AMI":
+            if not path_template.strip():
+                return []
+            validate_ami_path(path_template, gathering_path_settings("VRS")[1], self.model)
         worker = GatheringWorker(
             mode,
             ip_text,
@@ -375,8 +403,14 @@ class StripGatherSearchThread(QThread):
     def run(self) -> None:
         try:
             all_results: list[dict] = []
-            for mode in ("IVS", "VRS", "FVI"):
-                paths = self.build_paths(mode)
+            for mode in ("IVS", "VRS", "FVI", "AMI"):
+                try:
+                    paths = self.build_paths(mode)
+                except ValueError as error:
+                    all_results.append({"mode": mode, "scope": _("지정 경로"), "path": "", "error": str(error)})
+                    continue
+                if not paths:
+                    continue
                 self.progress.emit(f"[{mode}] {len(paths)}개 경로 검색")
                 from core.collection import enabled,collect
                 if enabled():
