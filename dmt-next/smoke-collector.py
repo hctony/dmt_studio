@@ -20,9 +20,19 @@ with tempfile.TemporaryDirectory() as directory:
     with patch.object(worker,'build_paths',return_value=[pc]):worker.run()
     assert not errors and results and results[0][2]['collection']['complete']
     assert 'SM03' in results[0][1]
+    ami = Path(directory)/'ami'
+    ami.mkdir()
+    (ami/'gather.txt').write_text(
+        '1,TEST-,TEST-01\nTEST-,TEST-01,2,1,B,EN02\nTEST-,TEST-01,EOS\n',
+        encoding='utf-8',
+    )
     search=StripGatherSearchThread('TEST-01','TEST');hits=[];search.finished.connect(hits.extend);search.failed.connect(errors.append)
-    with patch.object(search,'build_paths',return_value=[pc]):search.run()
-    assert not errors and len(hits)==3 and all(hit['coord_count']==1 for hit in hits)
+    with patch.object(search,'build_paths',side_effect=lambda mode: [ami] if mode=='AMI' else [pc]):
+        search.run()
+    assert not errors and len(hits)==4 and all(hit['coord_count']==1 for hit in hits)
+    assert {hit['mode'] for hit in hits} == {'IVS','VRS','FVI','AMI'}
+    ami_hit = next(hit for hit in hits if hit['mode']=='AMI')
+    assert Path(ami_hit['path']) == ami/'gather.txt' and ami_hit['codes'] == {'EN02':1}
     _,warm=collect([pc],30,'OTHER-','VRS',lambda:False,print)
     assert warm['complete'] and warm['hosts'][0]['reused']==1 and not warm['hosts'][0]['matched_strips']
     _,partial=collect([pc,Path(directory)/'offline'],30,'TEST-','VRS',lambda:False,print)
