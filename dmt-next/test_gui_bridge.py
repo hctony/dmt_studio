@@ -1101,6 +1101,57 @@ class GuiTests(unittest.TestCase):
             ivs, _ = gather('IVS')
             self.assertEqual(ivs, {'RX1234-01': []})
 
+    def test_bga_tab_uses_cached_server_paths_and_requests_images_for_the_selected_units(self):
+        self.c.input_path = self.root/'gui-inputs.json'
+        stats = self.tab(5)
+        stats.ivs_unit_ip_in.setText('192.0.2.4')
+        stats.ivs_unit_path_in.setText('BGA_TEST')
+        stats.vrs_path_in.clear()
+        tab = self.tab(12)
+        self.assertEqual(self.c.window.centralWidget().tabText(12), 'BGA TXT 집계')
+        self.assertEqual(set(tab.findChildren(W.QLineEdit)), {tab.model_in,tab.lot_in})
+        tab.model_in.setText('7N02-QA')
+        tab.lot_in.setText('QABGA-')
+        self.c.publish_work_roots()
+        manifest = self.root/'network-work-roots.json'
+        self.assertIn(r'\\192.0.2.4\BGA_TEST' + '\\', json.loads(manifest.read_text(encoding='utf-8')))
+        # An existing client session uses the same A-PC root, even with different local preferences.
+        stats.ivs_unit_path_in.setText('LOCAL_OLD_PATH')
+        result = {'matched':3, 'total_defective':2, 'units_by_code':{'EN02':{'U1','U2'}, 'SM03':{'U1'}},
+                  'reports':[{'complete':True}], 'scope':{}}
+        self.answers['directory'] = str(self.root/'images')
+        with patch.dict(os.environ, {'DMT_REMOTE_SESSION':'1','DMT_WORK_ROOTS_FILE':str(manifest)}), \
+             patch('core.collection.enabled', return_value=True), \
+             patch('core.bga_txt.collect_unit_defects', return_value=result) as gather, \
+             patch('workers.ivs_workers.connect') as connect:
+            self.action(tab.search_button, 'click')
+            deadline = time.monotonic()+4
+            while tab.running and time.monotonic()<deadline:
+                self.app.processEvents()
+                time.sleep(.01)
+            self.assertFalse(tab.running)
+            paths, model, lot, *_ = gather.call_args.args
+            self.assertEqual(paths, {'IVS':[Path(r'\\192.0.2.4\BGA_TEST')], 'VRS':[]})
+            self.assertEqual((model,lot), ('7N02-QA','QABGA-'))
+            self.assertEqual(tab.total.text(), '불량 Unit 합계 · 2')
+            self.assertEqual((tab.counts.item(0,0).text(),tab.counts.item(0,1).text()), ('EN02','2'))
+            connect.assert_not_called()
+            self.action(tab.image_button, 'click')
+            dialog = tab.quantity_dialog
+            self.assertEqual(set(dialog.quantities), {'EN02'})
+            self.action(dialog.quantities['EN02'], 'input', '2')
+            download = next(button for button in dialog.findChildren(W.QPushButton) if button.text()=='다운로드')
+            with patch('ui.tabs.bga_txt_tab.start_worker') as launch, patch('ui.tabs.bga_txt_tab.DATA_DIR', self.root):
+                self.action(download, 'click')
+                launch.assert_called_once_with(tab, tab.image_worker, stop_button=tab.stop_button)
+                tab.finish()
+            self.assertEqual(tab.image_worker.quantities, {'EN02':2})
+            self.assertEqual(tab.image_worker.baseline['bga_unit_barcodes'], {'U1','U2'})
+            self.assertEqual(tab.image_worker.directory,self.root/'outputs'/'BGA'/'7N02-QA'/'QABGA-')
+        tab.lot_in.setText('QABGB-')
+        self.assertEqual(tab.counts.rowCount(), 0)
+        self.assertFalse(tab.image_button.isEnabled())
+
     def test_ami_gathers_only_its_path_with_live_vrs_ips(self):
         from core.yield_handoff import latest
         from workers.gather_workers import GatheringWorker

@@ -268,6 +268,44 @@ class NasPerformanceTests(unittest.TestCase):
                                       f'{trial}/0270/Unit/U15/BC/p1_Sub2.bmp'})
                     self.assertEqual(len(list((self.root / mode).rglob('*.bmp'))), 6)
 
+    def test_bga_download_joins_unit_barcodes_and_stops_after_the_requested_originals(self):
+        from PySide6.QtGui import QColor, QImage
+        from workers.ivs_workers import FollowupImageDownloadThread
+
+        model, lot = '7A66-QA', 'QABGA23'
+        trial = self.root / f'data/AFVI2/{model}/{lot}/4'
+        for index, barcode in enumerate(('U5', 'U3', lot+'_U1', lot+'_OTHER'), start=1):
+            folder = f'{index:04d}'
+            bundle = trial / folder
+            photos = bundle / 'Unit/U7/BC'
+            photos.mkdir(parents=True)
+            (bundle / f'S{folder}_FC_IVS.xml').write_text(f'<Root barcode="{barcode}"/>')
+            (bundle / f'S{folder}_BC_IVS.xml').write_text(
+                '<Root><Unit><P1 unit_idx="7" ivs_1="EN02" img_merge_idx="1"/></Unit></Root>')
+            for suffix, color in zip(('_Sub2', '', '_Sub1'), ('red', 'green', 'blue')):
+                image = QImage(16, 16, QImage.Format_RGB32)
+                image.fill(QColor(color))
+                self.assertTrue(image.save(str(photos / f'p1{suffix}.bmp')))
+            os.utime(bundle, (1000000000+index, 1000000000+index))
+
+        saved, failures = [], []
+        worker = FollowupImageDownloadThread(
+            {}, {'EN02':2}, self.root/'bga-images', job={'model':model, 'lot':lot},
+            baseline={'raw_image_code':'EN02', 'bga_unit_barcodes':{'U1','U3','U5'}}, save_sources=False,
+        )
+        worker.completed.connect(lambda result, cancelled: saved.append((result,cancelled)))
+        worker.failed.connect(failures.append)
+        with patch('core.nas.NAS_ROOT', '/data'), patch('core.nas.MACHINES', ['AFVI2']), patch(
+                'workers.ivs_workers.connect', return_value=(SimpleNamespace(close=lambda:None), self.session())):
+            worker.run()
+        self.assertEqual(failures, [])
+        self.assertEqual(saved, [({'EN02':2}, False)])
+        self.assertEqual({row['strip_id'] for row in worker.source_rows}, {lot+'_U1','U3'})
+        self.assertEqual({row['face'] for row in worker.source_rows}, {'BC'})
+        self.assertEqual(len(list(worker.directory.rglob('*.bmp'))), 6)
+        self.assertEqual(list(worker.directory.rglob('*.csv')), [])
+        self.assertFalse(any('/0001/' in xml for xml in worker.xml_checked))
+
     def test_bc_barcode_fallback_checks_same_folder_and_preserves_explicit_identity(self):
         for folder, barcode in (('1', 'RX-02'), ('2', '')):
             local = self.root / 'trial' / folder

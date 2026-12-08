@@ -152,6 +152,13 @@ class InspectionStatsTab(QWidget):
         self._results: list = []
         self._build_ui()
         self._load_settings()
+        for widget, key in (
+            (self.ivs_unit_ip_in, 'inspection_stats/ivs_unit_ip'),
+            (self.ivs_unit_path_in, 'inspection_stats/ivs_unit_path'),
+            (self.vrs_ip_in, 'inspection_stats/vrs_ip'),
+            (self.vrs_path_in, 'inspection_stats/vrs_path'),
+        ):
+            widget.editingFinished.connect(lambda widget=widget, key=key: save_line_edit(widget, key))
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -259,6 +266,15 @@ class InspectionStatsTab(QWidget):
     def _build_paths(self, ip_str: str, base_path: str, mode: str) -> list:
         sub = base_path.strip().strip("\\")
         return [Path(f"\\\\{ip}\\{sub}") for ip in self._parse_ips(ip_str, mode)]
+
+    def bga_paths(self) -> dict[str, list[Path]]:
+        return {
+            stage: self._build_paths(ip.text(), folder.text(), 'VRS') if folder.text().strip() else []
+            for stage, ip, folder in (
+                ('IVS', self.ivs_unit_ip_in, self.ivs_unit_path_in),
+                ('VRS', self.vrs_ip_in, self.vrs_path_in),
+            )
+        }
 
     def calculate(self) -> None:
         save_line_edit(self.ivs_ip_in,       "inspection_stats/ivs_ip")

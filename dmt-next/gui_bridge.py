@@ -296,11 +296,18 @@ class Controller(C.QObject):
         if os.environ.get('DMT_REMOTE_SESSION') == '1':
             return
         from remote_paths import configured_work_roots
+        from core.bga_txt import CONFIG_KEY
         from core.ivs_result_transfer import CONFIG_NAME
         from core.yield_handoff import _write
         gathering_tab = self.window.centralWidget().widget(3)
         settings = {stage: gathering_tab.process_pages[stage].path_settings()
                     for stage in ('IVS', 'VRS', 'AMI')}
+        try:
+            bga = {stage: [str(path) for path in paths]
+                   for stage, paths in self.window.inspection_stats.bga_paths().items()}
+        except ValueError:
+            bga = {}
+        settings[CONFIG_KEY] = bga
         if settings != self.last_gathering_config:
             _write(self.input_path.parent / CONFIG_NAME, json.dumps(settings, ensure_ascii=False))
             self.last_gathering_config = settings
@@ -309,6 +316,7 @@ class Controller(C.QObject):
         if fields == self.last_work_inputs:
             return
         gathering = [row['path'] for row in self.gathering_roots()]
+        gathering.extend(path for paths in bga.values() for path in paths)
         roots = configured_work_roots(self.input_path.parent, gathering, fields)
         if roots != self.last_work_roots:
             _write(self.input_path.parent / 'network-work-roots.json', json.dumps(roots, ensure_ascii=False))

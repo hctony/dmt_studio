@@ -4,6 +4,7 @@ from core.i18n import _
 
 from PySide6.QtWidgets import QMainWindow, QTabWidget, QComboBox, QMessageBox, QApplication
 from core.i18n import Translator
+from ui.tabs.bga_txt_tab import BgaTxtTab
 
 from ui.tabs.full_xml_barcode_tab import FullXmlBarcodeTab
 from ui.tabs.gathering_strip_search_tab import GatheringStripSearchTab
@@ -30,7 +31,8 @@ class MainWindow(QMainWindow):
         tabs.addTab(FullXmlBarcodeTab(), _("전체 XML Barcode"))
         tabs.addTab(GatheringTab(), _("게더링 집계"))
         tabs.addTab(GatheringStripSearchTab(), _("게더링 Strip 검색"))
-        tabs.addTab(InspectionStatsTab(), _("검사 통계"))
+        self.inspection_stats = InspectionStatsTab()
+        tabs.addTab(self.inspection_stats, _("검사 통계"))
         yield_tab = YieldTab()
         tabs.addTab(yield_tab, _("수율 계산"))
         tabs.addTab(StripDiagnosisTab(), _("StripID 진단"))
@@ -39,6 +41,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(InspectionHistoryTab(), _("작업자 검사 이력"))
         self.xml_history = XmlHistoryTab()
         tabs.addTab(self.xml_history, _("후속 XML 검증 이력"))
+        tabs.addTab(BgaTxtTab(self.inspection_stats), _("BGA TXT 집계"))
         yield_tab.image_download_requested.connect(self.open_image_request)
         
         self.lang_combo = QComboBox()

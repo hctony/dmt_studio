@@ -49,6 +49,40 @@ app.whenReady().then(async()=>{try{
  }
  async function clickMessages(i,id){const cursor=(await api(i,'/api/events?after=0')).seq;let done=false;const request=rpc(i,'gui.action',{id,action:'click'}).finally(()=>{done=true;});const seen=new Set();for(let n=0;n<500&&!done;n++){for(const e of (await api(i,'/api/events?after='+cursor)).events){if(e.event==='dialog'&&e.dialog.kind==='message'&&!seen.has(e.dialog.id)){seen.add(e.dialog.id);await rpc(i,'dialog.reply',{id:e.dialog.id,value:1024});}}await delay(20);}return request;}
  await Promise.all(tokens.map((_,i)=>api(i,'/api/status')));
+ // Use an approved local fixture instead of the factory's BGA shares.
+ const bgaRoot=path.join(sources,'bga');
+ fs.mkdirSync(bgaRoot);
+ fs.writeFileSync(path.join(bgaRoot,'7N02-QA_QABGA-_QA_2026-12-08 103000.txt'),
+  '2,QABGA-,QABGA-_UNIT01\nQABGA-,QABGA-_UNIT01,1,1,T,EN02\nQABGA-,QABGA-_UNIT01,1,1,B,EN02\nQABGA-,QABGA-_UNIT01,EOS\n');
+ const configFile=path.join(root,'network-gathering-config.json');
+ const config=JSON.parse(fs.readFileSync(configFile,'utf8'));
+ fs.writeFileSync(configFile,JSON.stringify({...config,BGA_TXT:{IVS:[bgaRoot],VRS:[]}}));
+ let bga=await rpc(2,'gui.snapshot');
+ const bgaIndex=bga.root.labels.indexOf('BGA TXT 집계');
+ assert(bgaIndex>=0);
+ await rpc(2,'gui.action',{id:bga.root.id,action:'tab',value:bgaIndex});
+ bga=await rpc(2,'gui.snapshot');
+ const bgaInputs=walk(bga.root).filter(w=>w.type==='input');
+ assert.equal(bgaInputs.length,2);
+ await rpc(2,'gui.action',{id:bgaInputs[0].id,action:'input',value:'7N02-QA'});
+ await rpc(2,'gui.action',{id:bgaInputs[1].id,action:'input',value:'QABGA-'});
+ await rpc(2,'gui.action',{id:walk(bga.root).find(w=>w.type==='button'&&w.text==='BGA TXT 집계').id,action:'click'});
+ for(let n=0;n<100;n++){
+  bga=await rpc(2,'gui.snapshot');
+  if(!bga.busy)break;
+  await delay(50);
+ }
+ assert(!bga.busy);
+ const bgaResult=walk(bga.root).find(w=>w.type==='table');
+ assert.deepEqual(bgaResult.rows,[['EN02','1']]);
+ const bgaDownload=walk(bga.root).find(w=>w.type==='button'&&w.text==='선택 코드 이미지 다운로드');
+ assert(bgaDownload.enabled);
+ await rpc(2,'gui.action',{id:bgaDownload.id,action:'click'});
+ bga=await rpc(2,'gui.snapshot');
+ assert.equal(bga.dialogs[0].title,'선택 코드 이미지 다운로드');
+ assert.deepEqual(walk(bga.dialogs[0].content).filter(w=>w.type==='input').map(input=>input.value),['10']);
+ await rpc(2,'gui.action',{id:bga.dialogs[0].id,action:'reject'});
+ await rpc(2,'gui.action',{id:bga.root.id,action:'tab',value:0});
  const ivsSource=path.join(sources,'ivs-rate.json');fs.writeFileSync(ivsSource,JSON.stringify({schema:'dmt-studio-ivs-v1',model:'TEST',lot_id:'TEST-',population:{strip_ids:['TEST-01','TEST-02','TEST-03'],strip_count:3,units_per_strip:64,nas_grid_units:[64],missing_barcode_folders:0,parse_errors:0,scope:'lot',complete:true,total_units:192},records:[{strip_id:'TEST-01',machine:'A',model:'TEST',lot:'TEST-',trial:'T',strip_folder:'1',container:'Unit',face:'T',unit_idx:'1',img_merge_idx:'0',ivs_1:'SM03',code_main:'SM03',code_sub:'',def_side:'F',strip_pt_x:1,strip_pt_y:1,img_pt_x:0,img_pt_y:0,source_xml:'test.xml',images:[]}]}));
  const ivsState=await rpc(2,'gui.snapshot');const openJson=walk(ivsState.root).find(w=>w.type==='button'&&w.text==='JSON 열기');const loading=rpc(2,'gui.action',{id:openJson.id,action:'click'});let inputDialog;
  for(let n=0;n<100;n++){const response=await api(2,'/api/events?after=0');inputDialog=response.events.find(e=>e.event==='dialog'&&e.dialog.kind==='file')?.dialog;if(inputDialog)break;await delay(30);}assert(inputDialog);await rpc(2,'dialog.reply',{id:inputDialog.id,value:ivsSource});await loading;const rateState=await rpc(2,'gui.snapshot');assert(walk(rateState.root).some(w=>w.type==='table'&&w.headers.length===4&&w.rows.some(row=>row.includes('0.520833%'))));assert(walk(rateState.root).some(w=>w.type==='button'&&w.text==='중지'&&!w.enabled));
@@ -90,7 +124,7 @@ app.whenReady().then(async()=>{try{
   await rpc(index,'gui.action',{id:state.root.id,action:'tab',value:6});
  }
  const browser=new BrowserWindow({show:false,webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true,offscreen:true,backgroundThrottling:false}});await browser.loadURL(base);await browser.webContents.executeJavaScript(`document.querySelector('.overlay input[type=password]').value=${JSON.stringify(tokens[0].token)};document.querySelector('.overlay form').requestSubmit()`);
- for(let n=0;n<150;n++){if(await browser.webContents.executeJavaScript("document.querySelectorAll('#navigation button').length===12"))break;await delay(100);}assert(await browser.webContents.executeJavaScript("document.querySelectorAll('#navigation button').length===12"));
+ for(let n=0;n<150;n++){if(await browser.webContents.executeJavaScript("document.querySelectorAll('#navigation button').length===13"))break;await delay(100);}assert(await browser.webContents.executeJavaScript("document.querySelectorAll('#navigation button').length===13"));
  assert(await browser.webContents.executeJavaScript("localStorage.setItem('language','zh-TW');lang='zh-TW';labels();paint(true);document.querySelector('#navigation').textContent.includes('IVS 分析/查詢')"));
  for(let n=0;n<100;n++){if(await browser.webContents.executeJavaScript("Array.from(document.querySelectorAll('details.group button')).some(b=>b.textContent.includes('remote-yield.json'))"))break;await delay(100);}
  const destination=path.join(root,'browser-download.json');const downloaded=new Promise(resolve=>browser.webContents.session.once('will-download',(_e,item)=>{item.setSavePath(destination);item.once('done',(_e,state)=>resolve(state));}));await browser.webContents.executeJavaScript("Array.from(document.querySelectorAll('details.group button')).find(b=>b.textContent.includes('remote-yield.json')).click()");assert.equal(await downloaded,'completed');assert.equal(JSON.parse(fs.readFileSync(destination)).total_units,4);
@@ -261,7 +295,7 @@ app.whenReady().then(async()=>{try{
  for(let n=0;n<150;n++){
   if(navigationCount&&!browser.webContents.isLoading()){
    const ready=await Promise.race([
-    browser.webContents.executeJavaScript("document.querySelectorAll('#navigation button').length===12").catch(()=>false),
+    browser.webContents.executeJavaScript("document.querySelectorAll('#navigation button').length===13").catch(()=>false),
     delay(500).then(()=>false)
    ]);
    if(ready)break;
@@ -269,7 +303,7 @@ app.whenReady().then(async()=>{try{
   await delay(100);
  }
  assert(navigationCount>0);
- assert(await browser.webContents.executeJavaScript("document.querySelectorAll('#navigation button').length===12"));
+ assert(await browser.webContents.executeJavaScript("document.querySelectorAll('#navigation button').length===13"));
  assert.equal((await api(0,'/api/download?name=remote-yield.json')).total_units,4);
  console.log('B browser reconnected and retained its result');
  browser.destroy();
@@ -294,10 +328,10 @@ app.whenReady().then(async()=>{try{
  assert(await clientJs("(async()=>{try{await window.dmtCaptureBugReport();return false;}catch(error){return error.message.includes('BUG_REPORT_CLICK_REQUIRED');}})()"));
  await clientJs('(()=>{const key=document.querySelector(".overlay input[type=password]");if(key){key.value='+JSON.stringify(tokens[0].token)+';key.form.requestSubmit();}})()');
  for(let n=0;n<100;n++){
-  if(await clientJs("document.querySelectorAll('#navigation button').length===12"))break;
+  if(await clientJs("document.querySelectorAll('#navigation button').length===13"))break;
   await delay(50);
  }
- assert(await clientJs("document.querySelectorAll('#navigation button').length===12"));
+ assert(await clientJs("document.querySelectorAll('#navigation button').length===13"));
  const point=await clientJs("(()=>{const b=document.getElementById('bug-report').getBoundingClientRect();return {x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)};})()");
  localClient.focus();
  localClient.webContents.sendInputEvent({type:'mouseMove',...point});

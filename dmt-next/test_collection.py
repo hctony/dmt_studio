@@ -62,6 +62,38 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(first[self.pc][0][1].strip_id,'RX-01');self.assertEqual(second[self.pc][0][1].strip_id,'OTHER-01')
         self.assertEqual(warm['hosts'][0]['reused'],1);self.assertTrue(warm['complete'])
 
+    def test_bga_counts_unique_units_at_the_latest_result_and_reuses_native_cache(self):
+        from core.bga_txt import collect_unit_defects
+
+        lot, model = 'QABGA20', '7N02-QA'
+        vrs = self.root/'vrs'
+        vrs.mkdir()
+
+        def block(barcode, *codes):
+            defects = ''.join(f'{lot},{barcode},1,1,T,{code}\n' for code in codes)
+            return f'{len(codes)},{lot},{barcode}\n{defects}{lot},{barcode},EOS\n'
+
+        early = self.pc/f'{model}_{lot}_QA_2026-12-08 090000.txt'
+        early.write_text(block(lot+'_U1','EN02','EN02','SM03') + block(lot+'_U2','9998')
+                         + block(lot+'_U3','9998') + block(lot+'_U4','DR01'))
+        later = self.pc/f'{model}_{lot}_QA_2026-12-08 110000.txt'
+        later.write_text(block(lot+'_U4'))
+        # Inspection time in the name takes precedence over an old copy's newer mtime.
+        os.utime(early, (later.stat().st_atime, later.stat().st_mtime + 5))
+        (vrs/f'{model}_{lot}_QA_2026-12-08 120000.txt').write_text(block('U2') + block('U3','OT07'))
+        (self.pc/f'7A66-OTHER_{lot}_QA_2026-12-08 120000.txt').write_text('unrelated TXT format')
+        (self.pc/f'{model}_OTHER_QA_2026-12-08 120000.txt').write_text('unrelated LOT')
+        paths = {'IVS':[self.pc], 'VRS':[vrs]}
+        result = collect_unit_defects(paths, model, lot, lambda:False, lambda message:None)
+        self.assertEqual(result['matched'], 4)
+        self.assertEqual(result['total_defective'], 2)
+        self.assertEqual(result['units_by_code'], {'EN02':{'U1'}, 'SM03':{'U1'}, 'OT07':{'U3'}})
+        self.assertTrue(all(report['complete'] for report in result['reports']))
+        self.assertEqual(result['reports'][0]['hosts'][0]['nonmatching_files'], 2)
+        repeated = collect_unit_defects(paths, model, lot, lambda:False, lambda message:None)
+        self.assertEqual(repeated['units_by_code'], result['units_by_code'])
+        self.assertEqual(repeated['reports'][0]['hosts'][0]['reused'], 4)
+
     def test_strip_id_audit_reports_the_original_source_from_an_existing_index(self):
         from core.collection import reports_for_inputs, write_export
 

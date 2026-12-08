@@ -116,7 +116,7 @@ def indexed_blocks(file,lot,strip_id_findings):
                 source_mtime=file['mtime_ns']/1e9,source_order=order) for order,payload in rows for b in [json.loads(payload)]]
 
 
-def collect(paths,days,lot,mode,should_stop,progress,force=False,scope=None):
+def collect(paths,days,lot,mode,should_stop,progress,force=False,scope=None,*,source_filter=None):
     run_id=uuid.uuid4().hex
     report={'schema':'dmt-collection-v1','id':run_id,'mode':mode,'lot':lot,'hosts':[],
             'complete':False,'started_at':time.time(),'engine':'go','rework_scope':scope or {},'strip_id_findings':[]}
@@ -149,6 +149,10 @@ def collect(paths,days,lot,mode,should_stop,progress,force=False,scope=None):
             host=by_path.get(str(path),{'path':str(path),'state':'incomplete','errors':['HOST_REPORT_MISSING'],'files':[],'found':0})
             items=[];failed=[]
             files=sorted(host.get('files') or [],key=lambda f:(f['mtime_ns'],f['path']))
+            if source_filter is not None:
+                discovered=len(files)
+                files=[file for file in files if source_filter(file['path'])]
+                host['nonmatching_files']=discovered-len(files)
             for position,file in enumerate(files,1):
                 if should_stop():raise OperationCancelled()
                 file_findings = []
@@ -165,7 +169,7 @@ def collect(paths,days,lot,mode,should_stop,progress,force=False,scope=None):
                 except Exception as error:failed.append({'path':file['path'],'error':str(error)})
                 report['strip_id_findings'].extend(dict(finding, process=mode) for finding in file_findings)
                 if position==1 or position%100==0 or position==len(files):progress(f"[INDEX] {path} · {position}/{len(files)} TXT")
-            host['parse_errors']=failed;host['processed']=len(host.get('files') or [])-len(failed)-host.get('scope_excluded',0)
+            host['parse_errors']=failed;host['processed']=len(files)-len(failed)-host.get('scope_excluded',0)
             host['matched_strips']=len({item.strip_id for _,item in items})
             if failed:host['state']='incomplete'
             with closing(sqlite3.connect(cache_root()/'collection-index.sqlite',timeout=15)) as db, db:

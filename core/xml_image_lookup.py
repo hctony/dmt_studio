@@ -7,6 +7,7 @@ import stat
 
 from config import IMAGE_EXTENSIONS
 from core import nas
+from core.bga_txt import unit_barcode
 from core.cancellation import check_cancelled
 from core.image_catalog import ImageCatalog
 from core.ivs import find_ivs_files, paired_front_xml, paired_strip_barcode, parse_ivs_xml, read_inspection_barcode
@@ -143,8 +144,15 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
     sftp._dmt_lazy_images = True
     after = cutoff(baseline.get('scope', {}))
     lot_key = lot.strip().upper().rstrip('-')
+    bga_targets = baseline.get('bga_unit_barcodes')
+
+    def matches_barcode(barcode):
+        if bga_targets is not None:
+            return unit_barcode(lot, barcode) in bga_targets
+        return lot_from_strip_id(barcode).rstrip('-') == lot_key
+
     for context in iter_lot_trials(model, lot, sftp, should_stop, newest_first=True):
-        valid = load_valid_bundle_indexes(context.path, sftp)
+        valid = load_valid_bundle_indexes(context.path, sftp) if bga_targets is None else None
         for folder in recent_dirs(sftp, context.path):
             check_cancelled(should_stop)
             index = folder_index(folder)
@@ -154,7 +162,7 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
             discovered = find_ivs_files(f'{context.path}/{folder}', sftp)
             paths = discovered
             pairs = {}
-            if index not in valid:
+            if valid is not None and index not in valid:
                 # A named front file can verify the Strip for a read-only BC image request.
                 pairs = {path: front for path in paths if (front := paired_front_xml(path, paths))}
                 paths = pairs
@@ -165,12 +173,16 @@ def iter_image_samples(sftp, model, lot, baseline, remaining_codes, should_stop,
                 front_barcode = None
                 if path in pairs:
                     front_barcode = read_inspection_barcode(sftp, pairs[path], allow_full_read=True)
-                    if not front_barcode or lot_from_strip_id(front_barcode).rstrip('-') != lot_key:
+                    if not front_barcode or not matches_barcode(front_barcode):
+                        continue
+                if bga_targets is not None:
+                    barcode = read_inspection_barcode(sftp, path, files[path])
+                    if barcode and not matches_barcode(barcode):
                         continue
                 records = parse_xml(path, sftp, context, folder, should_stop=should_stop,
                                     allowed_codes=remaining_codes, barcode_hint=front_barcode)
                 for record in records:
-                    if (lot_from_strip_id(record.strip_id).rstrip('-') == lot_key
+                    if (matches_barcode(record.strip_id)
                             and (front_barcode is None or record.strip_id == front_barcode)):
                         yield record
 

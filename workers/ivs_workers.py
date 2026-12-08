@@ -427,7 +427,7 @@ class FollowupImageDownloadThread(QThread):
     failed = Signal(str)
     dmt_background = True
 
-    def __init__(self, candidates, quantities, directory, *, job=None, baseline=None, title=None):
+    def __init__(self, candidates, quantities, directory, *, job=None, baseline=None, title=None, save_sources=True):
         super().__init__()
         self.candidates = candidates
         self.baseline = baseline or {}
@@ -460,6 +460,7 @@ class FollowupImageDownloadThread(QThread):
         self.job = job
         self.source_rows = []
         self.source_index = None
+        self.save_sources = save_sources
         self.cancel = threading.Event()
         self.ssh = None
         self.run_id = uuid4().hex[:12]
@@ -518,7 +519,7 @@ class FollowupImageDownloadThread(QThread):
             })
 
     def save_source_index(self):
-        if not self.source_rows:
+        if not self.save_sources or not self.source_rows:
             return
         output = self.directory / f'DMT-image-sources-{self.run_id}.csv'
         staging = output.with_name('.' + output.name + '.tmp')

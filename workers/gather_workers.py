@@ -17,7 +17,7 @@ from core.gather import (
     gather_line_coords, coords_by_code,
 )
 from core.utils import lot_from_strip_id
-from core.cancellation import OperationCancelled
+from core.cancellation import OperationCancelled, check_cancelled
 
 
 def _setting_text(key: str, default: str = "") -> str:
@@ -320,6 +320,38 @@ class GatheringWorker(QThread):
     def default_ip_prefix(self) -> str:
         return "192.168.0." if self.mode.upper() == "FVI" else "110.15.136."
 
+
+class BgaTxtWorker(QThread):
+    collected = Signal(dict)
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(self, paths, model, lot):
+        super().__init__()
+        self.paths, self.model, self.lot = paths, model, lot
+        self._stop = False
+        self.dmt_progress = {'stage': 'BGA TXT 집계', 'value': 0, 'max': 0, 'detail': f'{model} · {lot}'}
+
+    def stop(self):
+        self._stop = True
+
+    def progress(self, detail):
+        self.dmt_progress = {**self.dmt_progress, 'detail': detail}
+
+    def run(self):
+        from core.bga_txt import collect_unit_defects
+        from core.collection import enabled
+
+        try:
+            if not enabled():
+                raise RuntimeError(_('BGA TXT 집계에 DMT Studio 수집 엔진이 필요합니다.'))
+            result = collect_unit_defects(self.paths, self.model, self.lot, lambda: self._stop, self.progress)
+            check_cancelled(lambda: self._stop)
+            self.collected.emit(result)
+        except OperationCancelled:
+            self.cancelled.emit()
+        except Exception as error:
+            self.failed.emit(str(error))
 
 class StripGatherSearchThread(QThread):
     progress = Signal(str)
