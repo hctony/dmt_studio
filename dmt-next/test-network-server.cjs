@@ -6,13 +6,16 @@ async function fixture(t,concurrency=1){const root=await fs.mkdtemp(path.join(os
    snapshot:{root:{id:'root'},context:{lot_in:'TEST-'}},
    async call(method,args){
     if(method==='gui.action'&&args.action==='click'){
-     this.busy=true;this.snapshot.busy=true;emit({event:'snapshot',snapshot:{...this.snapshot}});return true;
+     this.busy=true;this.snapshot.busy=true;emit({event:'snapshot',snapshot:{...this.snapshot}});
+     emit({event:'dialog',dialog:{id:1,kind:'message'}});
+     return true;
     }
     if(method==='gui.action'&&args.action==='stop-task'){
      if(!this.busy||args.id!==this.taskId)return {applied:false,reason:'task-stale'};
      this.busy=false;this.snapshot.busy=false;emit({event:'snapshot',snapshot:{...this.snapshot}});return {applied:true,background:false};
     }
     if(method==='dialog.reply'){
+     this.lastDialogReply=args;
      this.busy=false;this.snapshot.busy=false;emit({event:'snapshot',snapshot:{...this.snapshot}});return true;
     }
     if(method==='gui.action'&&args.action==='input')this.input=args.value;
@@ -68,7 +71,28 @@ test('browser reconnect sees only outstanding dialogs, not old completed saves',
 test('remote browsing rejects traversal and symlinks; downloads belong to the key',async t=>{const s=await fixture(t);await s.api(0);await s.api(1);const sessions=Array.from(s.server.sessions.values());await fs.writeFile(path.join(s.sources,'allowed.txt'),'source');await fs.writeFile(path.join(s.root,'private.txt'),'private');assert.equal((await s.api(0,'/api/browse',{path:s.sources})).status,200);assert.equal((await s.api(0,'/api/browse',{path:path.join(s.sources,'../private.txt')})).status,403);assert.equal((await s.api(0,'/api/browse',{path:path.join(s.root,'.env')})).status,403);
  await fs.symlink(s.root,path.join(s.sources,'escape'),'junction');assert.equal((await s.api(0,'/api/browse',{path:path.join(s.sources,'escape/private.txt')})).status,403);
  await fs.writeFile(path.join(sessions[0].dir,'outputs','result.txt'),'B result');await fs.writeFile(path.join(sessions[1].dir,'outputs','result.txt'),'C result');assert.equal(await(await s.api(0,'/api/download?name=result.txt')).text(),'B result');assert.equal(await(await s.api(1,'/api/download?name=result.txt')).text(),'C result');assert.equal((await s.api(0,'/api/download?name=..%2F.env')).status,403);await assert.rejects(s.rpc(0,'gui.export-settings',{}),/Unsupported/);});
-test('save dialogs write only private outputs; invalid names keep the dialog retryable',async t=>{const s=await fixture(t);await s.api(0);const session=[...s.server.sessions.values()][0];session.fileDialog={id:3,kind:'save'};await assert.rejects(s.rpc(0,'dialog.reply',{id:3,value:'../private.txt'}),/파일명/);assert(session.fileDialog);await s.rpc(0,'dialog.reply',{id:3,value:'report.xlsx'});assert.equal(session.fileDialog,null);});
+test('overlapping dialogs replay on reconnect and every save reply keeps path validation',async t=>{
+ const s=await fixture(t);
+ await s.api(0);
+ const session=[...s.server.sessions.values()][0];
+ const events=async after=>(await s.api(0,'/api/events?after='+after)).json();
+ const pending=async()=> (await events(0)).events.filter(e=>e.event==='dialog').map(e=>e.dialog.id);
+ for(const [id,kind] of [[1,'save'],[2,'save'],[3,'message']]){
+  s.server.observe(session,{event:'dialog',dialog:{id,kind}});
+ }
+ assert.deepEqual(await pending(),[1,2,3]);
+ const {seq}=await events(0);
+ await s.rpc(0,'dialog.reply',{id:3,value:1024});
+ assert((await events(seq)).events.some(event=>event.event==='dialog-closed'&&event.id===3));
+ assert.deepEqual(await pending(),[1,2]);
+ await assert.rejects(s.rpc(0,'dialog.reply',{id:1,value:'../private.txt'}),/파일명/);
+ assert.deepEqual(await pending(),[1,2]);
+ await s.rpc(0,'dialog.reply',{id:1,value:'report.xlsx'});
+ assert.equal(session.client.lastDialogReply.value,path.join(session.dir,'outputs','report.xlsx'));
+ assert.deepEqual(await pending(),[2]);
+ await s.rpc(0,'dialog.reply',{id:2,value:null});
+ assert.deepEqual(await pending(),[]);
+});
 test('canonical output paths work through Windows directory aliases',async t=>{const s=await fixture(t);await s.api(0);const session=[...s.server.sessions.values()][0];await fs.writeFile(path.join(session.dir,'outputs','report.txt'),'aliased output');const alias=path.join(s.root,'session-alias');await fs.symlink(session.dir,alias,'junction');session.dir=alias;assert.equal(await(await s.api(0,'/api/download?name=report.txt')).text(),'aliased output');});
 test('measurement keeps actual runs, includes queues and requires three different LOTs',async t=>{const s=await fixture(t);for(let n=0;n<3;n++){s.measurement.begin('A',{lot_in:'LOT'+n,control:'IVS 스캔'},n*10);const run=s.measurement.active.get('A');Object.assign(run,{started:Date.now()-10000,peakRssBytes:100000,peakHostCpu:20,peakHostMemory:30});s.measurement.end('A');}assert.equal(s.measurement.report().recommendation.trialConcurrency,2);assert.equal(s.measurement.report().recommendation.distinctLots,3);s.measurement.sample();assert(s.measurement.latest.totalMemoryBytes>0);assert(s.measurement.export().notes.length>0);s.measurement.enabled=false;s.measurement.begin('A');s.measurement.end('A');assert.equal(s.measurement.runs.length,3);});
 

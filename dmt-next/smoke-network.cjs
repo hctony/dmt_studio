@@ -168,7 +168,6 @@ app.whenReady().then(async()=>{try{
   await rpc(0,'gui.action',{id:fields[index].id,action:'input',value});
  }
  const compareBrowser=code=>browser.webContents.executeJavaScript(code);
- await compareBrowser("dialogRequest=null;renderDialogs()");
  let calculationDone=false;
  const recalculation=rpc(0,'gui.action',{id:yieldState.find(w=>w.type==='button'&&w.text==='수율 계산').id,action:'click'})
   .finally(()=>{calculationDone=true;});

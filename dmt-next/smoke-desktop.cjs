@@ -1,10 +1,59 @@
 const {app,BrowserWindow}=require('electron');
+const assert=require('node:assert/strict');
 const path=require('node:path');const fs=require('node:fs');
 app.setPath('userData',path.join(__dirname,'smoke-user-data'));
 process.env.DMT_HEADLESS='1';
 app.disableHardwareAcceleration();
 require('./desktop');
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
+async function until(check,label){
+ for(let attempt=0;attempt<100;attempt++){
+  const found=await check();
+  if(found)return found;
+  await delay(50);
+ }
+ throw new Error('Timed out: '+label);
+}
+async function verifyYieldRecalculation(win){
+ const js=code=>win.webContents.executeJavaScript(code);
+ const input=(id,action,value)=>js('window.studio.action('+JSON.stringify({id,action,value})+')');
+ const walk=w=>w?[w,...(w.children||[]).flatMap(walk),...walk(w.content)]:[];
+ const txt=path.join(app.getPath('userData'),'yield-recalc-smoke.txt');
+ const lines='1,RX1234-,RX1234-01\nRX1234-,RX1234-01,1,1,T,SM03\nRX1234-,RX1234-01,EOS\n';
+ fs.writeFileSync(txt,lines+'0,RX1234-,\nRX1234-,,EOS\nRX1234-,EOL\n');
+ await input((await js('window.studio.snapshot()')).root.id,'tab',6);
+ const widgets=walk((await js('window.studio.snapshot()')).root);
+ const fields=widgets.filter(w=>w.type==='input');
+ assert.equal(fields.length,11);
+ const values=['SMOKE-YIELD',txt,'','','','','','','','4','3'];
+ for(const [i,value] of values.entries())await input(fields[i].id,'input',value);
+ const button=text=>JSON.stringify('button[data-control="'+widgets.find(w=>w.type==='button'&&w.text===text).id+'"]');
+ const calc=button('수율 계산');
+ const preview=button('코드 미리보기');
+ const click=selector=>js('document.querySelector('+selector+').click()');
+ const title=()=>js("document.querySelector('#modals .overlay:last-child h2')?.textContent");
+ const accept=()=>js("document.querySelector('#modals .overlay:last-child .modal-actions button').click()");
+ await js("void window.studio.onEvent(m=>{if(m.event==='dialog'&&m.dialog.title==='입력 변경')window.sawStaleYieldInput=true;})");
+ await click(calc);
+ const firstWarning=await until(title,'calculation warning');
+ assert.match(firstWarning,/Strip ID/);
+ await input(fields[9].id,'input','5');
+ await click(preview);
+ await until(()=>js('window.sawStaleYieldInput'),'stale input warning event');
+ assert.equal(await title(),firstWarning);
+ assert.equal(await js('document.querySelector('+calc+').disabled'),true);
+ await accept();
+ await until(async()=>await title()==='입력 변경','stale input warning after calculation warning');
+ await accept();
+ await until(()=>js('!document.querySelector('+calc+').disabled'),'calculation button unlocked');
+ fs.writeFileSync(txt,lines+'RX1234-,EOL\n');
+ await click(calc);
+ await until(()=>js("document.getElementById('content').textContent.includes('총 Unit: 5개')&&!document.querySelector("+calc+").disabled"),'new Unit count');
+ await click(preview);
+ await until(async()=>await title()==='성적서 코드 미리보기','preview after recalculation');
+ await js("document.querySelector('#modals .modal-head button').click()");
+ await until(async()=>!await title(),'preview closed');
+}
 app.whenReady().then(async()=>{
  try{
   let win;for(let i=0;i<100;i++){win=BrowserWindow.getAllWindows()[0];if(win&&!win.webContents.isLoading())break;await delay(100);}
@@ -80,10 +129,11 @@ app.whenReady().then(async()=>{
   await win.webContents.executeJavaScript('window.studio.exportWorkflows()');
   const exported=JSON.parse(fs.readFileSync(exportPath,'utf8'));
   if(!exported.runs.some(r=>r.lot==='SMOKE01-'&&r.events.some(e=>e.event==='action')))throw new Error('Workflow action log not exported');
+  await verifyYieldRecalculation(win);
   await win.webContents.executeJavaScript(`window.studio.action({id:${JSON.stringify(initial.root.id)},action:'tab',value:0})`);
   await delay(800);
   try{const image=await win.webContents.capturePage();fs.writeFileSync(path.join(__dirname,'studio-smoke.png'),image.toPNG());}catch(e){console.log('Screenshot unavailable: '+e.message);}
-  console.log(JSON.stringify({tabs:initial.root.labels.length,translation:translated,dialogRoundTrip:true,workflowPanel:true,workflowExport:true}));
+  console.log(JSON.stringify({tabs:initial.root.labels.length,translation:translated,dialogRoundTrip:true,yieldRecalculation:true,workflowPanel:true,workflowExport:true}));
   app.quit();
  }catch(e){console.error(e);app.exit(1);}
 });

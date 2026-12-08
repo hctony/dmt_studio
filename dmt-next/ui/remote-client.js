@@ -56,10 +56,11 @@
   if(token)form.requestSubmit();
  }
  async function upload(file){const response=await request('/api/upload?name='+encodeURIComponent(file.name),{method:'POST',body:file});return (await response.json()).path;}
- function showFileDialog(d,reply){if(document.querySelector('[data-remote-dialog="'+d.id+'"]'))return;
+ function showFileDialog(d,reply){
   const body=el('div','column');const note=el('p','',text('폴더와 경로는 A PC 기준입니다. 저장 결과는 이 PC에서 다운로드할 수 있습니다.','資料夾與路徑以 A 電腦為準，儲存結果可下載至本機。'));body.append(note);const selected=new Set();let current='';
-  const finish=async value=>{overlay.remove();await reply(value);refreshFiles();};const overlay=modal(d.title,body,()=>finish(null));overlay.dataset.remoteDialog=d.id;document.body.append(overlay);
-  if(d.kind==='save'){const name=el('input');name.value=(d.path||'result.txt').split(/[\\/]/).pop();const save=el('button','',text('A PC에 저장','儲存至 A 電腦'));save.onclick=()=>finish(name.value);body.append(name,save);return;}
+  const finish=async value=>{try{await reply(value);refreshFiles();}catch(error){note.textContent=error.message;}};const overlay=modal(d.title,body,()=>finish(null));overlay.dataset.remoteDialog=d.id;document.body.append(overlay);
+  const close=()=>overlay.remove();
+  if(d.kind==='save'){const name=el('input');name.value=(d.path||'result.txt').split(/[\\/]/).pop();const save=el('button','',text('A PC에 저장','儲存至 A 電腦'));save.onclick=()=>finish(name.value);body.append(name,save);return close;}
   const address=el('input');address.placeholder=text('A PC의 허용된 경로','A 電腦允許的路徑');const go=el('button','',text('이동','前往'));const list=el('div','remote-files');const chosen=el('p');const confirm=el('button','',text('선택 완료','完成選取'));const roots=el('button','',text('허용 폴더 목록','允許的資料夾'));body.append(address,go,roots,list,chosen,confirm);
   const preview=()=>chosen.textContent=[...selected].join('\n');
   async function browse(value){try{const data=await (await request('/api/browse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:value})})).json();list.replaceChildren();if(data.file){selected.clear();selected.add(data.file);preview();return;}current=data.path||'';address.value=current;
@@ -69,6 +70,7 @@
   go.onclick=()=>browse(address.value);roots.onclick=()=>browse('');confirm.onclick=()=>{if(d.kind==='directory'){if(current)finish(current);}else if(selected.size)finish(d.kind==='files'?[...selected]:[...selected][0]);};
   if(d.kind!=='directory'){const load=el('input');load.type='file';load.multiple=d.kind==='files';load.onchange=async()=>{try{for(const file of load.files){selected.add(await upload(file));}preview();}catch(e){note.textContent=e.message;}};body.append(el('label','',text('이 PC의 파일 업로드 (파일당 최대 8 MB)','上傳本機檔案（每個檔案最多 8 MB）')),load);}
   browse('');
+  return close;
  }
  window.studio={remote:true,showFileDialog,language:async()=>{},snapshot:()=>rpc('gui.snapshot'),action:args=>rpc('gui.action',args),reply:args=>rpc('dialog.reply',args),stepImage:direction=>rpc('gui.image-step',{direction}),onEvent:fn=>{listeners.add(fn);return()=>listeners.delete(fn);},
   workflow:(method,args)=>rpc('workflow.'+method,args),exportWorkflows:async()=>{saveBlob(new Blob([JSON.stringify(await rpc('workflow.export'),null,2)],{type:'application/json'}),'dmt-workflows.json');return 'download';},

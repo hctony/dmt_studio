@@ -2,6 +2,9 @@ const $=id=>document.getElementById(id);
 let lang=localStorage.getItem('language')==='zh-TW'?'zh-TW':'ko';
 let snapshot,dialogRequest=null,lastHash='',pending=0,imageViewer=null;
 const clickRequests=new Set();
+const dialogRequests=new Map();
+const dialogReplies=new Set();
+let closeFileDialog=null;
 const dictionary=window.DMT_TRANSLATIONS||{};
 const connectionButton=document.createElement('button');connectionButton.id='connection';document.querySelector('footer').prepend(connectionButton);
 const phrases=Object.keys(dictionary).filter(k=>k.length>3).sort((a,b)=>b.length-a.length);
@@ -80,16 +83,35 @@ function render(w){
  if(w.id)n.dataset.key=w.id;return n;
 }
 function modal(title,content,onClose){const overlay=el('div','overlay');const box=el('section','modal');box.setAttribute('role','dialog');box.setAttribute('aria-modal','true');const head=el('div','modal-head');head.append(el('h2','',t(title)));if(onClose){const close=el('button','','×');close.setAttribute('aria-label',tr('닫기','關閉'));close.onclick=onClose;head.append(close);}box.append(head,content);overlay.append(box);return overlay;}
+function syncDialogRequest(){
+ const next=dialogRequests.values().next().value??null;
+ if(dialogRequest===next)return;
+ closeFileDialog?.();
+ closeFileDialog=null;
+ dialogRequest=next;
+ renderDialogs();
+}
 function renderDialogs(){
  const host=$('modals');host.replaceChildren();
  (snapshot?.dialogs||[]).forEach(d=>host.append(modal(d.title,render(d.content),()=>action(d.id,'reject'))));
  if(dialogRequest){const d=dialogRequest;const body=el('div');body.append(el('p','',t(d.text)));let input;
-  const reply=async value=>{dialogRequest=null;renderDialogs();try{await window.studio.reply({id:d.id,value});}catch(e){dialogRequest=d;renderDialogs();error(e);}};
-  if(['file','files','save','directory'].includes(d.kind)&&window.studio.showFileDialog){window.studio.showFileDialog(d,reply);return;}
+  const reply=async value=>{
+   if(dialogRequest!==d||dialogReplies.has(d.id))return;
+   dialogReplies.add(d.id);
+   try{
+    await window.studio.reply({id:d.id,value});
+    if(dialogRequests.get(d.id)===d)dialogRequests.delete(d.id);
+    syncDialogRequest();
+   }finally{dialogReplies.delete(d.id);}
+  };
+  if(['file','files','save','directory'].includes(d.kind)&&window.studio.showFileDialog){
+   closeFileDialog??=window.studio.showFileDialog(d,reply);
+   return;
+  }
   if(d.kind==='item'){input=el(d.editable?'input':'select');if(d.editable){input.value=d.items[d.current]||'';}else{d.items.forEach(v=>{const o=el('option','',v);o.value=v;input.append(o);});input.selectedIndex=d.current;}body.append(input);}
   const actions=el('div','modal-actions');
-  if(d.kind==='message'){const names={Ok:tr('확인','確定'),Yes:tr('예','是'),No:tr('아니오','否'),Cancel:tr('취소','取消'),Close:tr('닫기','關閉'),Retry:tr('재시도','重試'),Abort:tr('중단','中止')};d.buttons.forEach(option=>{const b=el('button','',names[option.name]||option.name);b.onclick=()=>reply(option.value);actions.append(b);});}
-  else{const cancel=el('button','',tr('취소','取消'));cancel.onclick=()=>reply(null);const ok=el('button','',tr('확인','確定'));ok.onclick=()=>reply(input.value);actions.append(cancel,ok);}
+  if(d.kind==='message'){const names={Ok:tr('확인','確定'),Yes:tr('예','是'),No:tr('아니오','否'),Cancel:tr('취소','取消'),Close:tr('닫기','關閉'),Retry:tr('재시도','重試'),Abort:tr('중단','中止')};d.buttons.forEach(option=>{const b=el('button','',names[option.name]||option.name);b.onclick=()=>reply(option.value).catch(error);actions.append(b);});}
+  else{const cancel=el('button','',tr('취소','取消'));cancel.onclick=()=>reply(null).catch(error);const ok=el('button','',tr('확인','確定'));ok.onclick=()=>reply(input.value).catch(error);actions.append(cancel,ok);}
   body.append(actions);host.append(modal(d.title,body));
  }
 }
@@ -120,7 +142,19 @@ $('settings').onclick=()=>window.studio.settingsFolder().catch(error);
 const updateLabels={development:['개발 실행','開發模式'],idle:['대기','待命'],checking:['업데이트 확인 중','正在檢查更新'],downloading:['다운로드 중','下載中'],current:['최신 버전','最新版本'],ready:['업데이트 준비됨 — 재시작 가능','更新已備妥 — 可重新啟動'],installing:['업데이트 및 재시작 중','正在更新並重新啟動'],error:['업데이트 확인 실패','更新檢查失敗']};
 async function updateStatus(check=false){try{const u=await(check?window.studio.checkUpdate():window.studio.updateStatus());window.showUpdateStatus?.(u,check);const label=updateLabels[u.status]||[u.status,u.status];$('version').textContent=`v${u.version} · ${tr(...label)}${u.progress?' '+u.progress+'%':''}`;}catch(e){error(e);}}
 $('updates').onclick=()=>updateStatus(true);
-window.studio.onEvent(m=>{if(m.event==='snapshot'){snapshot=m.snapshot;paint();}else if(m.event==='dialog'){dialogRequest=m.dialog;renderDialogs();}else if(m.event==='error')error(m.error);});
+window.studio.onEvent(m=>{
+ if(m.event==='snapshot'){snapshot=m.snapshot;paint();}
+ else if(m.event==='dialog'){
+  if(!dialogRequests.has(m.dialog.id))dialogRequests.set(m.dialog.id,m.dialog);
+  syncDialogRequest();
+ }else if(m.event==='dialog-closed'){
+  dialogRequests.delete(m.id);
+  syncDialogRequest();
+ }else if(m.event==='backend-error'){
+  dialogRequests.clear();
+  syncDialogRequest();
+ }else if(m.event==='error')error(m.error);
+});
 labels();window.studio.snapshot().then(s=>{snapshot=s;paint();}).catch(error);updateStatus();setInterval(()=>updateStatus(),10000);
 
 function renderProgress(tasks=[]){

@@ -56,15 +56,17 @@ class NetworkServer {
  async getSession(identity){const id=crypto.createHash('sha256').update(identity.token).digest('hex').slice(0,24);if(this.sessions.has(id))return this.sessions.get(id);if(this.opening.has(id))return this.opening.get(id);
   const promise=(async()=>{const dir=path.join(this.root,'remote-sessions',id);const fresh=!sync.existsSync(path.join(dir,'gui-inputs.json'));await fs.mkdir(path.join(dir,'outputs'),{recursive:true});await fs.mkdir(path.join(dir,'uploads'),{recursive:true});
    if(fresh){const settings=await this.seed();await fs.writeFile(path.join(dir,'settings-seed.json'),JSON.stringify(settings));for(const name of ['gui-inputs.json','yield_model_settings.json']){try{await fs.copyFile(path.join(this.root,name),path.join(dir,name));}catch(e){if(e.code!=='ENOENT')throw e;}}try{await fs.mkdir(path.join(dir,'templates'),{recursive:true});await fs.copyFile(path.join(this.root,'templates/report.xlsx'),path.join(dir,'templates/report.xlsx'));}catch(e){if(e.code!=='ENOENT')throw e;}}
-   const s={id,name:identity.name,dir,events:[],seq:0,inFlight:0,queued:false,generation:crypto.randomUUID()};
+   const s={id,name:identity.name,dir,events:[],pendingDialogs:new Map(),seq:0,inFlight:0,queued:false,generation:crypto.randomUUID()};
    s.client=this.createClient(e=>this.observe(s,e),{dataDir:dir,env:{DMT_REMOTE_SESSION:'1',DMT_NAS_GEOMETRY:'1',DMT_SETTINGS_FILE:path.join(dir,'settings.ini'),DMT_CACHE_DIR:path.join(this.root,'cache'),DMT_SERVER_NAS_ENV:path.join(this.root,'.env'),DMT_ALLOWED_ROOTS:JSON.stringify(this.config.roots),DMT_WORK_ROOTS_FILE:this.workRootsFile}});
    this.sessions.set(id,s);try{await s.client.call('gui.snapshot');return s;}catch(e){this.sessions.delete(id);s.client.close();throw e;}
   })();this.opening.set(id,promise);try{return await promise;}finally{this.opening.delete(id);}
  }
  observe(s,event){this.measurement.observe(s.id,event);if(event.event==='resources'||event.event==='resources-unavailable')return;
-  s.seq++;if(event.event==='snapshot'){s.lastSnapshot={...event,seq:s.seq};s.client.snapshot=event.snapshot;s.client.busy=event.snapshot.busy;}else{s.events.push({...event,seq:s.seq});s.events=s.events.slice(-100);}
-  if(event.event==='dialog'){s.pendingDialog=event.dialog;if(['file','files','directory','save'].includes(event.dialog.kind))s.fileDialog=event.dialog;}
-  if(event.event==='backend-error')s.failed=true;
+  const entry={...event,seq:++s.seq};
+  if(event.event==='snapshot'){s.lastSnapshot=entry;s.client.snapshot=event.snapshot;s.client.busy=event.snapshot.busy;}
+  else if(event.event==='dialog')s.pendingDialogs.set(event.dialog.id,entry);
+  else{s.events.push(entry);s.events=s.events.slice(-100);}
+  if(event.event==='backend-error'){s.failed=true;s.pendingDialogs.clear();}
   this.release(s);
  }
  observeLocal(event){this.measurement.observe('A',event);if(event.event==='snapshot')this.release(this.localSession);if(event.event==='backend-error'){this.localSession.failed=true;this.release(this.localSession);}}
@@ -136,7 +138,23 @@ class NetworkServer {
  async files(s){const root=path.join(s.dir,'outputs');const list=[];const visit=async(dir,depth)=>{if(depth>8||list.length>=10000)return;for(const e of await fs.readdir(dir,{withFileTypes:true})){if(e.name.startsWith('.')||e.isSymbolicLink())continue;const file=path.join(dir,e.name);if(e.isDirectory())await visit(file,depth+1);else if(e.isFile()){const stat=await fs.stat(file);list.push({name:path.relative(root,file).split(path.sep).join('/'),size:stat.size,modified:stat.mtimeMs});}if(list.length>=10000)break;}};await visit(root,0);return list.sort((a,b)=>b.modified-a.modified);}
  async archive(s){if(s.archiving||s.queued||s.client.busy||s.inFlight)throw new Error('작업 완료 후 다운로드하세요. / 請先完成工作再下載。');s.archiving=true;s.nextContext={...s.client.snapshot?.context,clientName:s.name,control:'결과 ZIP 다운로드'};try{await this.admission(s);s.inFlight++;try{return await s.client.call('gui.archive-results');}finally{s.inFlight--;this.release(s);}}finally{s.archiving=false;}}
  async download(s,name,res){if(typeof name!=='string'||!name||path.isAbsolute(name)||name.split(/[\\/]/).some(p=>p==='..'||p.startsWith('.')))throw deny('Invalid file');const file=await this.checkedPath(s,path.join(s.dir,'outputs',name));if(!within(await fs.realpath(path.join(s.dir,'outputs')),file))throw deny('Invalid file');const stat=await fs.stat(file);if(!stat.isFile())throw deny('Invalid file');this.transfers++;try{res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':stat.size,'Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(path.basename(name))}`,'Cache-Control':'no-store'});await pipeline(sync.createReadStream(file),res);}finally{this.transfers--;}}
- async reply(s,args){const d=s.fileDialog;let result;if(d&&d.id===args.id){let value=args.value;if(value){if(d.kind==='save'){const name=path.basename(String(value));if(!name||name!==value||name.startsWith('.')||name.length>180||/[<>:"/\\|?*\x00-\x1f]/.test(name))throw deny('파일명만 입력하세요. / 請僅輸入檔名。');value=path.join(s.dir,'outputs',name);}else{const values=Array.isArray(value)?value:[value];for(const item of values)await this.checkedPath(s,item);if(d.kind==='directory'&&/저장/.test(d.title)){value=path.join(s.dir,'outputs');}}}s.fileDialog=null;result=await this.invoke(s,'dialog.reply',{id:args.id,value});}else result=await this.invoke(s,'dialog.reply',args);if(s.pendingDialog?.id===args.id)s.pendingDialog=null;return result;}
+ async reply(s,args){
+  const d=s.pendingDialogs.get(args.id)?.dialog;
+  if(!d)return true;
+  let value=args.value;
+  if(value&&d.kind==='save'){
+   const name=path.basename(String(value));
+   if(!name||name!==value||name.startsWith('.')||name.length>180||/[<>:"/\\|?*\x00-\x1f]/.test(name))throw deny('파일명만 입력하세요. / 請僅輸入檔名。');
+   value=path.join(s.dir,'outputs',name);
+  }else if(value&&['file','files','directory'].includes(d.kind)){
+   const values=Array.isArray(value)?value:[value];
+   for(const item of values)await this.checkedPath(s,item);
+   if(d.kind==='directory'&&/저장/.test(d.title))value=path.join(s.dir,'outputs');
+  }
+  const result=await this.invoke(s,'dialog.reply',{id:d.id,value});
+  if(s.pendingDialogs.delete(d.id))this.observe(s,{event:'dialog-closed',id:d.id});
+  return result;
+ }
  async request(req,res){res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Frame-Options','DENY');
   const host=String(req.headers.host||'').toLowerCase();const allowed=new Set(this.addresses().map(v=>new URL(v).host));for(const name of ['localhost',os.hostname().toLowerCase(),os.hostname().toLowerCase()+'.local'])allowed.add(`${name}:${this.server?.address()?.port||this.config.port}`);if(!allowed.has(host))throw deny('Invalid host');
   if(req.headers.origin&&req.headers.origin!==`http://${host}`)throw deny('Invalid origin');
@@ -149,7 +167,16 @@ class NetworkServer {
   if(!this.accepting)throw new Error('서버가 종료 중입니다. / 伺服器正在關閉。');
   if(route==='/api/file'&&req.method==='GET'){const key=url.searchParams.get('ticket');const ticket=this.tickets.get(key);if(!ticket||ticket.expires<Date.now())throw deny('Download link expired');this.tickets.delete(key);await this.download(ticket.session,ticket.name,res);return;}
   const identity=this.authenticate(req);const s=await this.getSession(identity);
-  if(route==='/api/events'&&req.method==='GET'){if(s.pollLost)this.diagnostics?.write('client-reconnected',{client:s.name,session:s.id,gapMs:Date.now()-s.lastPoll});s.lastPoll=Date.now();s.pollLost=false;const after=Number(url.searchParams.get('after'))||0;const events=s.events.filter(e=>e.seq>after&&(e.event!=='dialog'||e.dialog.id===s.pendingDialog?.id));if(s.lastSnapshot?.seq>after)events.push(s.lastSnapshot);events.sort((a,b)=>a.seq-b.seq);json(res,{seq:s.seq,events,generation:s.generation,queue:s.queued,active:this.leases.has(s),name:s.name});return;}
+  if(route==='/api/events'&&req.method==='GET'){
+   if(s.pollLost)this.diagnostics?.write('client-reconnected',{client:s.name,session:s.id,gapMs:Date.now()-s.lastPoll});
+   s.lastPoll=Date.now();s.pollLost=false;
+   const after=Number(url.searchParams.get('after'))||0;
+   const events=[...s.events,...s.pendingDialogs.values()].filter(e=>e.seq>after);
+   if(s.lastSnapshot?.seq>after)events.push(s.lastSnapshot);
+   events.sort((a,b)=>a.seq-b.seq);
+   json(res,{seq:s.seq,events,generation:s.generation,queue:s.queued,active:this.leases.has(s),name:s.name});
+   return;
+  }
   if(route==='/api/diagnostics'&&req.method==='POST'){const value=JSON.parse((await body(req,16000)).toString());s.diagnosticTimes=(s.diagnosticTimes||[]).filter(t=>Date.now()-t<60000);if(s.diagnosticTimes.length<12){s.diagnosticTimes.push(Date.now());this.diagnostics?.write('client-browser',{client:s.name,session:s.id,context:s.client.snapshot?.context,browserEvent:String(value.kind||'unknown').slice(0,60),message:String(value.message||'').slice(0,4000),stack:String(value.stack||'').slice(0,6000),heapUsedBytes:Number(value.heapUsedBytes)||null,heapLimitBytes:Number(value.heapLimitBytes)||null});}json(res,{ok:true});return;}
   if(route==='/api/files'&&req.method==='GET'){json(res,await this.files(s));return;}
   if(route==='/api/archive'&&req.method==='POST'){json(res,await this.archive(s));return;}
